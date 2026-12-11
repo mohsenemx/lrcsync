@@ -1,9 +1,10 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../../../core/settings/app_settings_controller.dart';
 import '../../../../core/utils/rtl_helper.dart';
@@ -33,17 +34,47 @@ class LiveLyricsScreen extends StatefulWidget {
 }
 
 class _LiveLyricsScreenState extends State<LiveLyricsScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final Ticker _ticker;
   final ScrollController _scrollController = ScrollController();
 
-  Duration _livePosition = Duration.zero;
   Duration? _draggingPosition;
   int _activeLineIndex = -1;
   String? _lastAutoFetchedTrackKey;
+  String? _lastLiveTrackKey;
   List<GlobalKey> _lineKeys = [];
   int _lastLineCount = 0;
 
+  // Every lyric frame is a pure function of the playback position, so the
+  // notifier publishes at most ~30 times a second instead of once per ticker
+  // frame: the same visuals for half the repaints. While the track is paused
+  // or absent, nothing changes and nothing is published at all.
+  static const int _minPublishDeltaMs = 33;
+  int _lastPublishedMs = -999999999;
+  int _lastTickWallMs = -999999999;
+  bool _forceNextTick = false;
+
+  // Playback position is published through a notifier so that per-frame
+  // motion (the active line's fill, the seek bar) repaints only the widgets
+  // that draw it, instead of rebuilding the whole screen 60 times a second.
+  final ValueNotifier<Duration> _live = ValueNotifier(Duration.zero);
+
+  // Shared depth-of-field filters (see _buildLyricsBody).
+  static final ui.ImageFilter _blurNear = ui.ImageFilter.blur(
+    sigmaX: 1.8,
+    sigmaY: 1.8,
+  );
+  static final ui.ImageFilter _blurFar = ui.ImageFilter.blur(
+    sigmaX: 3.2,
+    sigmaY: 3.2,
+  );
+
+  // The ticker only runs while this tab is the visible one and the app is
+  // in the foreground; the PageView keeps this screen alive, so without
+  // gating it we'd keep rebuilding lyrics nobody is looking at.
+  bool _appVisible = true;
+
+  bool _wakelockEnabled = false;
   void _openScreenshotSheet() {
     final track = widget.controller.currentTrack;
     final parsed = widget.controller.lyricsResult?.parsed;
@@ -82,17 +113,70 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.settings.addListener(_syncWakelock);
     widget.controller.addListener(_onControllerChanged);
-    _ticker = createTicker(_onTick)..start();
+    _ticker = createTicker(_onTick);
     _onControllerChanged();
+    _syncWakelock();
+    final initialTrack = widget.controller.currentTrack;
+    if (initialTrack != null) {
+      _publishPosition(initialTrack.estimatedLivePosition, force: true);
+    }
+    _syncTicker();
+    _scrollToActiveLine(_activeLineIndex);
   }
 
   @override
   void dispose() {
+    widget.settings.removeListener(_syncWakelock);
+    WidgetsBinding.instance.removeObserver(this);
+    WakelockPlus.disable();
     widget.controller.removeListener(_onControllerChanged);
     _ticker.dispose();
+    _live.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant LiveLyricsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Re-evaluate when this tab becomes active/inactive (PageView, etc.)
+    if (oldWidget.isActive != widget.isActive) {
+      _syncWakelock();
+      _syncTicker();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      // Force a re-sync on return so we don't stay in a disabled state.
+      _wakelockEnabled = false;
+      _syncWakelock();
+      _appVisible = true;
+      _syncTicker();
+      // Rebuild so the blob background picks the running clock back up.
+      if (mounted) setState(() {});
+    } else {
+      // paused / inactive / detached: don't hold the screen on, and stop
+      // painting lyrics nobody can see.
+      _wakelockEnabled = false;
+      WakelockPlus.disable();
+      _appVisible = false;
+      _syncTicker();
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _syncWakelock() async {
+    final shouldEnable = widget.settings.keepScreenAwake && widget.isActive;
+
+    if (shouldEnable == _wakelockEnabled) return;
+    _wakelockEnabled = shouldEnable;
+    await WakelockPlus.toggle(enable: shouldEnable);
   }
 
   void _onControllerChanged() {
@@ -103,6 +187,17 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     }
 
     final trackKey = '${track.title}_${track.artist}';
+
+    // A new (or externally seeked/paused) track must move the fill right away,
+    // whether or not the ticker is currently allowed to run.
+    if (_lastLiveTrackKey != trackKey || !track.isPlaying) {
+      _lastLiveTrackKey = trackKey;
+      _publishPosition(
+        _draggingPosition ?? track.estimatedLivePosition,
+        force: true,
+      );
+    }
+
     if (_lastAutoFetchedTrackKey != trackKey &&
         widget.controller.lyricsResult == null &&
         !widget.controller.isFetchingLyrics) {
@@ -111,10 +206,21 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     }
   }
 
-  void _onTick(Duration _) {
+  void _onTick(Duration elapsed) {
+    // Wall-clock gate: everything below only needs to run ~30 times a second,
+    // so the other ticker callbacks cost one integer comparison.
+    final nowMs = elapsed.inMilliseconds;
+    if (!_forceNextTick && nowMs - _lastTickWallMs < _minPublishDeltaMs) {
+      return;
+    }
+    _forceNextTick = false;
+    _lastTickWallMs = nowMs;
+
     final track = widget.controller.currentTrack;
     if (track == null || !mounted) return;
 
+    // While the user scrubs, the dragged position wins over the extrapolated
+    // one, so the lyrics preview the seek.
     final newPos = _draggingPosition ?? track.estimatedLivePosition;
     final parsed = widget.controller.lyricsResult?.parsed;
 
@@ -129,14 +235,51 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
       }
     }
 
-    final lineChanged = newActiveIndex != _activeLineIndex;
-    setState(() {
-      _livePosition = newPos;
-      _activeLineIndex = newActiveIndex;
-    });
+    // Steady state: publish the position on the notifier only. The active
+    // line and the seek bar listen to it; the rest of the screen (every
+    // other lyric line, the track island chrome) is left untouched.
+    _publishPosition(newPos);
 
-    if (lineChanged && newActiveIndex >= 0 && _draggingPosition == null) {
-      _scrollToActiveLine(newActiveIndex);
+    if (newActiveIndex != _activeLineIndex) {
+      setState(() => _activeLineIndex = newActiveIndex);
+      if (_draggingPosition == null && newActiveIndex >= 0) {
+        _scrollToActiveLine(newActiveIndex);
+      }
+    }
+  }
+
+  // Every lyric frame is a pure function of the playback position, so the
+  // notifier publishes at most ~30 times a second instead of once per ticker
+  // frame: the same visuals for half the repaints. While the track is paused
+  // or absent, nothing changes and nothing is published at all.
+  void _publishPosition(Duration position, {bool force = false}) {
+    final ms = position.inMilliseconds;
+    if (!force && (ms - _lastPublishedMs).abs() < _minPublishDeltaMs) return;
+    _lastPublishedMs = ms;
+    _live.value = position;
+  }
+
+  /// Republish position after the ticker was paused (hidden tab / background)
+  /// so the display never shows a stale line or fill.
+  void _resyncPosition() {
+    if (!mounted) return;
+    final track = widget.controller.currentTrack;
+    if (track == null) return;
+    _forceNextTick = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onTick(Duration.zero);
+    });
+  }
+
+  /// The ticker runs only while this page is the visible one and the app is
+  /// in the foreground.
+  void _syncTicker() {
+    final shouldRun = widget.isActive && _appVisible;
+    if (shouldRun && !_ticker.isActive) {
+      _ticker.start();
+      _resyncPosition();
+    } else if (!shouldRun && _ticker.isActive) {
+      _ticker.stop();
     }
   }
 
@@ -158,8 +301,8 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
 
   void _seekToPosition(Duration target, int lineIndex) {
     widget.controller.seekTo(target);
+    _publishPosition(target, force: true);
     setState(() {
-      _livePosition = target;
       _scrollToActiveLine(lineIndex);
       _activeLineIndex = lineIndex;
     });
@@ -179,9 +322,9 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     }
 
     widget.controller.seekTo(target);
+    _publishPosition(target, force: true);
     setState(() {
       _draggingPosition = null;
-      _livePosition = target;
       _activeLineIndex = targetLineIndex;
     });
 
@@ -195,12 +338,6 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
       _lastLineCount = count;
       _lineKeys = List.generate(count, (_) => GlobalKey());
     }
-  }
-
-  String _formatDuration(Duration d) {
-    final min = d.inMinutes;
-    final sec = (d.inSeconds % 60).toString().padLeft(2, '0');
-    return '$min:$sec';
   }
 
   @override
@@ -247,8 +384,6 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
           _ensureLineKeys(parsed.lines.length);
         }
 
-        final displayedPosition = _draggingPosition ?? _livePosition;
-
         return Scaffold(
           extendBodyBehindAppBar: true,
           body: Stack(
@@ -258,6 +393,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
               _AnimatedCoverBlobsBackground(
                 artBytes: track.artBytes,
                 isPlaying: track.isPlaying,
+                animating: widget.isActive && _appVisible,
               ),
 
               // 2. Full-Screen Lyrics Viewport
@@ -272,8 +408,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
                     child: _FloatingTrackIsland(
                       track: track,
                       controller: widget.controller,
-                      livePosition: displayedPosition,
-                      formattedLivePosition: _formatDuration(displayedPosition),
+                      live: _live,
                       syncType: parsed?.syncType,
                       isOverlayActive: widget.overlayBridge.isOverlayActive,
                       onToggleOverlay: _handleToggleOverlay,
@@ -281,7 +416,11 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
                           ? _openScreenshotSheet
                           : null,
                       onScrubUpdate: (pos) {
-                        setState(() => _draggingPosition = pos);
+                        // Plain field write: the slider draws its own drag
+                        // state and the notifier drives the lyrics, so a
+                        // pointer move must not rebuild the whole screen.
+                        _draggingPosition = pos;
+                        _publishPosition(pos, force: true);
                       },
                       onSeekSelected: _seekFromProgressBar,
                     ),
@@ -396,46 +535,62 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
               ? 0.0
               : (distance == 1 ? 1.8 : 3.2);
 
-          Widget lineContent = line.hasWords && isActive
-              ? _WordByWordActiveLine(
-                  line: line,
-                  livePosition: _livePosition,
-                  isRtl: isRtl,
-                  fontSize: widget.settings.lyricsFontSize,
-                  onWordTap: (wordStart) => _seekToPosition(wordStart, index),
-                  isCenter: isCentered,
-                )
-              : Text(
-                  line.text.isEmpty ? '•••' : line.text,
-                  textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-                  textAlign: lineTextAlign,
-
-                  style: textTheme.headlineSmall?.copyWith(
-                    fontFamily: isRtl ? 'Vazirmatn' : null,
-                    fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
-                    color: isActive ? scheme.primary : scheme.onSurface,
-                    height: 1.35,
-                    fontSize: widget.settings.lyricsFontSize,
-                    shadows: isActive
-                        ? [
-                            Shadow(
-                              color: scheme.primary.withValues(alpha: 0.35),
-                              blurRadius: 18,
-                            ),
-                          ]
-                        : null,
-                  ),
-                );
+          Widget lineContent;
+          if (isActive && (line.isInstrumental || line.text.trim().isEmpty)) {
+            // Instrumental/empty line: three dots light up one by one across
+            // the wait. Finishing all three means the next line is due.
+            lineContent = _InstrumentDots(
+              gap: line.endTime - line.startTime,
+              live: _live,
+              lineStart: line.startTime,
+              fontSize: widget.settings.lyricsFontSize,
+            );
+          } else if (line.hasWords && isActive) {
+            lineContent = _WordByWordActiveLine(
+              line: line,
+              live: _live,
+              isRtl: isRtl,
+              fontSize: widget.settings.lyricsFontSize,
+              onWordTap: (wordStart) => _seekToPosition(wordStart, index),
+              isCenter: isCentered,
+              perLetterAnimation: widget.settings.animateLetters,
+            );
+          } else {
+            lineContent = Text(
+              line.text.isEmpty ? '•••' : line.text,
+              textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+              textAlign: lineTextAlign,
+              style: textTheme.headlineSmall?.copyWith(
+                fontFamily: isRtl ? 'Vazirmatn' : null,
+                fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+                color: isActive ? scheme.primary : scheme.onSurface,
+                height: 1.35,
+                fontSize: widget.settings.lyricsFontSize,
+                shadows: isActive
+                    ? [
+                        Shadow(
+                          color: scheme.primary.withValues(alpha: 0.35),
+                          blurRadius: 18,
+                        ),
+                      ]
+                    : null,
+              ),
+            );
+          }
 
           if (blurSigma > 0) {
             lineContent = ImageFiltered(
-              imageFilter: ui.ImageFilter.blur(
-                sigmaX: blurSigma,
-                sigmaY: blurSigma,
-              ),
+              // Shared native filters: allocating one per line per rebuild is
+              // pure garbage on a mid-range device.
+              imageFilter: blurSigma <= 2.0 ? _blurNear : _blurFar,
               child: lineContent,
             );
           }
+
+          // One raster layer per line: when the active line fills, or a line
+          // change fades/scales several lines, the cached text is re-composited
+          // instead of repainting the whole viewport every frame.
+          lineContent = RepaintBoundary(child: lineContent);
 
           return GestureDetector(
             key: _lineKeys[index],
@@ -446,12 +601,17 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
               alignment: lineAlignment,
               padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
               child: AnimatedScale(
-                scale: isActive ? 1.03 : 0.94,
+                // Neutralized when centered (kept, not removed): scaling
+                // around Alignment.center spreads words sideways away from
+                // the center, which reads as a shift. Side-anchored modes
+                // keep the pop, where the anchored edge stays pinned.
+                scale: isCentered ? 1.0 : (isActive ? 1.03 : 0.94),
                 alignment: lineAlignment,
-                duration: const Duration(milliseconds: 350),
-                curve: Curves.easeOutBack,
+                duration: const Duration(milliseconds: 450),
+                curve: Curves.easeOutCubic,
                 child: AnimatedOpacity(
-                  duration: const Duration(milliseconds: 320),
+                  duration: const Duration(milliseconds: 450),
+                  curve: Curves.easeOutCubic,
                   opacity: isActive
                       ? 1.0
                       : (isPast ? 0.32 : (distance == 1 ? 0.58 : 0.38)),
@@ -474,9 +634,15 @@ class _AnimatedCoverBlobsBackground extends StatefulWidget {
   final Uint8List? artBytes;
   final bool isPlaying;
 
+  /// False while the page is hidden or the app is backgrounded: the blob field
+  /// is kept at its last frame instead of burning a full-screen blur on 60
+  /// invisible seconds.
+  final bool animating;
+
   const _AnimatedCoverBlobsBackground({
     required this.artBytes,
     required this.isPlaying,
+    this.animating = true,
   });
 
   @override
@@ -487,17 +653,57 @@ class _AnimatedCoverBlobsBackground extends StatefulWidget {
 class _AnimatedCoverBlobsBackgroundState
     extends State<_AnimatedCoverBlobsBackground>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
+  // A full-screen blurred layer is the most expensive thing on this page, so
+  // the blob field is driven by its own throttled ticker rather than a 60 fps
+  // AnimationController: ~25 fps while playing (ambient motion does not read
+  // any faster) and ~10 fps while paused.
+  static const int _playFrameMs = 40;
+  static const int _idleFrameMs = 100;
+  static const int _maxStepMs = 250;
+  static const double _cycleSeconds = 28.0;
+  static const double _blurSigma = 55;
+
+  late final Ticker _ticker;
+  final ValueNotifier<double> _phase = ValueNotifier(0.0);
+
+  int _lastPaintMs = 0;
+  ui.ImageFilter? _blur;
   List<Color> _palette = [];
+
+  // Cached so that rebuilding this widget (theme change, new track) doesn't
+  // allocate a fresh native filter every time.
+  ui.ImageFilter get _blurFilter =>
+      _blur ??= ui.ImageFilter.blur(sigmaX: _blurSigma, sigmaY: _blurSigma);
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 24),
-    )..repeat();
+    _ticker = createTicker(_onTick);
+    if (widget.animating) {
+      _ticker.start();
+    }
     _extractPalette(widget.artBytes);
+  }
+
+  void _onTick(Duration elapsed) {
+    final ms = elapsed.inMilliseconds;
+    final budget = widget.isPlaying ? _playFrameMs : _idleFrameMs;
+    // Clamped: after the ticker was parked (hidden tab) the elapsed gap is
+    // huge, and the field should ease back in rather than teleport.
+    final sincePaint = _lastPaintMs == 0
+        ? budget
+        : (ms - _lastPaintMs).clamp(0, _maxStepMs);
+    if (sincePaint < budget) return;
+
+    // Advance by the real time since the last painted frame, so throttling
+    // changes the frame rate but never the speed of the drift.
+    _lastPaintMs = ms;
+
+    // Paused: the field keeps breathing, just much slower, so the page never
+    // feels frozen over a stopped track.
+    final drift = widget.isPlaying ? 1.0 : 0.35;
+    _phase.value =
+        (_phase.value + (sincePaint / 1000.0) / _cycleSeconds * drift) % 1.0;
   }
 
   @override
@@ -506,11 +712,20 @@ class _AnimatedCoverBlobsBackgroundState
     if (oldWidget.artBytes != widget.artBytes) {
       _extractPalette(widget.artBytes);
     }
+    if (oldWidget.animating != widget.animating) {
+      if (widget.animating) {
+        _lastPaintMs = 0;
+        _ticker.start();
+      } else {
+        _ticker.stop();
+      }
+    }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _ticker.dispose();
+    _phase.dispose();
     super.dispose();
   }
 
@@ -583,25 +798,44 @@ class _AnimatedCoverBlobsBackgroundState
         fit: StackFit.expand,
         children: [
           ColoredBox(color: scheme.surface),
+
+          // Blob field. Repaints are driven by _phase (≈25 fps playing,
+          // ≈10 fps paused) instead of a 60 fps controller, so the full-screen
+          // blur pass below runs roughly a quarter as often.
           ImageFiltered(
-            imageFilter: ui.ImageFilter.blur(sigmaX: 65, sigmaY: 65),
+            imageFilter: _blurFilter,
             child: AnimatedBuilder(
-              animation: _controller,
-              builder: (context, _) {
-                return CustomPaint(
-                  painter: _ColorBlobsPainter(
-                    progress: _controller.value,
-                    colors: colors,
-                    isDark: isDark,
-                  ),
-                );
-              },
+              animation: _phase,
+              builder: (context, _) => CustomPaint(
+                painter: _ColorBlobsPainter(
+                  phase: _phase.value,
+                  colors: colors,
+                  isDark: isDark,
+                ),
+              ),
             ),
           ),
-          // Soft contrast scrim so lyrics stay crisp and legible
+
+          // Contrast scrim with depth: lighter in the lyric band so the cover
+          // colours show through, closing down toward the edges and the island.
           DecoratedBox(
             decoration: BoxDecoration(
-              color: scheme.surface.withValues(alpha: isDark ? 0.52 : 0.62),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: const [0.0, 0.42, 1.0],
+                colors: isDark
+                    ? [
+                        scheme.surface.withValues(alpha: 0.44),
+                        scheme.surface.withValues(alpha: 0.5),
+                        scheme.surface.withValues(alpha: 0.76),
+                      ]
+                    : [
+                        scheme.surface.withValues(alpha: 0.56),
+                        scheme.surface.withValues(alpha: 0.62),
+                        scheme.surface.withValues(alpha: 0.82),
+                      ],
+              ),
             ),
           ),
         ],
@@ -611,71 +845,87 @@ class _AnimatedCoverBlobsBackgroundState
 }
 
 class _ColorBlobsPainter extends CustomPainter {
-  final double progress;
+  final double phase;
   final List<Color> colors;
   final bool isDark;
 
   const _ColorBlobsPainter({
-    required this.progress,
+    required this.phase,
     required this.colors,
     required this.isDark,
   });
 
+  /// Blob recipes: anchor, wobble amplitude, harmonics, phase offsets, radius,
+  /// breathing and strength — [ax, ay, ampX, ampY, hx, hy, px, py, radius,
+  /// breathH, breathPhase, alpha]. Every harmonic is an integer multiple of
+  /// the base cycle, so the field loops seamlessly instead of snapping when
+  /// the phase wraps.
+  static const List<List<double>> _recipes = [
+    [0.26, 0.16, 0.26, 0.14, 1, 2, 0.0, 1.1, 0.78, 1, 0.0, 1.0],
+    [0.78, 0.26, 0.20, 0.16, 2, 1, 2.1, 0.7, 0.66, 2, 1.9, 1.0],
+    [0.22, 0.62, 0.24, 0.18, 1, 3, 3.2, 2.5, 0.80, 1, 3.3, 1.0],
+    [0.80, 0.70, 0.18, 0.20, 2, 1, 4.5, 1.8, 0.70, 3, 4.7, 1.0],
+    [0.50, 0.42, 0.30, 0.22, 1, 2, 5.1, 3.9, 0.92, 2, 2.4, 1.0],
+    [0.55, 0.92, 0.28, 0.10, 3, 1, 1.3, 5.2, 0.62, 1, 0.8, 1.0],
+    // Wide, slow wash: keeps a tint under the travelling pools so corners
+    // never fall back to flat surface colour.
+    [0.45, 0.50, 0.12, 0.16, 1, 1, 2.7, 0.6, 1.65, 1, 1.6, 0.45],
+  ];
+
   @override
   void paint(Canvas canvas, Size size) {
-    final t = progress * 2 * math.pi;
-    final shortestSide = size.shortestSide;
+    final t = phase * 2 * math.pi;
+    final shortest = size.shortestSide;
+    final colorCount = colors.length;
 
-    // 5 organic drifting trajectories using harmonic sine/cosine waves
-    final blobs = [
-      Offset(
-        size.width * (0.25 + 0.28 * math.sin(t + 0.4)),
-        size.height * (0.22 + 0.20 * math.cos(t * 2 + 1.1)),
-      ),
-      Offset(
-        size.width * (0.75 + 0.25 * math.cos(t + 2.0)),
-        size.height * (0.30 + 0.25 * math.sin(t + 0.7)),
-      ),
-      Offset(
-        size.width * (0.30 + 0.30 * math.cos(t * 2 + 3.2)),
-        size.height * (0.68 + 0.22 * math.sin(t + 2.5)),
-      ),
-      Offset(
-        size.width * (0.72 + 0.24 * math.sin(t + 4.5)),
-        size.height * (0.75 + 0.20 * math.cos(t + 1.8)),
-      ),
-      Offset(
-        size.width * (0.50 + 0.32 * math.sin(t * 2 + 5.1)),
-        size.height * (0.48 + 0.28 * math.cos(t + 3.9)),
-      ),
-    ];
+    // The whole field sways a few degrees, so no two sweeps cross alike.
+    final cx = size.width / 2;
+    final cy = size.height / 2;
+    canvas.translate(cx, cy);
+    canvas.rotate(0.08 * math.sin(t));
+    canvas.translate(-cx, -cy);
 
-    final radii = [
-      shortestSide * 0.68,
-      shortestSide * 0.62,
-      shortestSide * 0.72,
-      shortestSide * 0.60,
-      shortestSide * 0.58,
-    ];
+    final paint = Paint()
+      ..blendMode = isDark ? BlendMode.screen : BlendMode.srcOver;
+    final baseAlpha = isDark ? 0.55 : 0.42;
 
-    final baseAlpha = isDark ? 0.68 : 0.55;
+    for (var i = 0; i < _recipes.length; i++) {
+      final r = _recipes[i];
 
-    for (var i = 0; i < blobs.length; i++) {
-      final color = colors[i % colors.length];
-      final center = blobs[i];
-      final radius = radii[i];
+      final center = Offset(
+        size.width * (r[0] + r[2] * math.sin(r[4] * t + r[6])),
+        size.height * (r[1] + r[3] * math.cos(r[5] * t + r[7])),
+      );
 
-      final paint = Paint()
-        ..shader = ui.Gradient.radial(
-          center,
-          radius,
-          [
-            color.withValues(alpha: baseAlpha),
-            color.withValues(alpha: baseAlpha * 0.45),
-            color.withValues(alpha: 0.0),
-          ],
-          const [0.0, 0.55, 1.0],
-        );
+      // Slow breathing keeps each blob from looking like a rigid disc.
+      final radius =
+          shortest * r[8] * (1.0 + 0.14 * math.sin(r[9] * t + r[10]));
+      final alpha = baseAlpha * r[11];
+
+      // Neighbouring cover colours melt into one another over time, so the
+      // palette itself drifts instead of sitting static for the whole song.
+      final mix = 0.5 + 0.5 * math.sin(t + i * 1.7);
+      final color = Color.lerp(
+        colors[i % colorCount],
+        colors[(i + 1) % colorCount],
+        mix,
+      )!;
+
+      // A touch of white in the core turns overlapping blobs into light
+      // rather than paint.
+      final core = isDark ? Color.lerp(color, Colors.white, 0.22)! : color;
+
+      paint.shader = ui.Gradient.radial(
+        center,
+        radius,
+        [
+          core.withValues(alpha: alpha),
+          color.withValues(alpha: alpha * 0.62),
+          color.withValues(alpha: alpha * 0.20),
+          color.withValues(alpha: 0.0),
+        ],
+        const [0.0, 0.34, 0.72, 1.0],
+      );
 
       canvas.drawCircle(center, radius, paint);
     }
@@ -683,7 +933,7 @@ class _ColorBlobsPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ColorBlobsPainter oldDelegate) {
-    return oldDelegate.progress != progress ||
+    return oldDelegate.phase != phase ||
         oldDelegate.colors != colors ||
         oldDelegate.isDark != isDark;
   }
@@ -692,8 +942,7 @@ class _ColorBlobsPainter extends CustomPainter {
 class _FloatingTrackIsland extends StatelessWidget {
   final TrackInfo track;
   final NowPlayingController controller;
-  final Duration livePosition;
-  final String formattedLivePosition;
+  final ValueListenable<Duration> live;
   final LyricsSyncType? syncType;
   final bool isOverlayActive;
   final VoidCallback onToggleOverlay;
@@ -704,8 +953,7 @@ class _FloatingTrackIsland extends StatelessWidget {
   const _FloatingTrackIsland({
     required this.track,
     required this.controller,
-    required this.livePosition,
-    required this.formattedLivePosition,
+    required this.live,
     required this.syncType,
     required this.isOverlayActive,
     required this.onToggleOverlay,
@@ -718,11 +966,6 @@ class _FloatingTrackIsland extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-
-    final maxMs = track.duration.inMilliseconds > 0
-        ? track.duration.inMilliseconds.toDouble()
-        : 1.0;
-    final currentMs = livePosition.inMilliseconds.toDouble().clamp(0.0, maxMs);
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(28),
@@ -825,61 +1068,13 @@ class _FloatingTrackIsland extends StatelessWidget {
               ),
               const SizedBox(height: 8),
 
-              // Material Design 3 Interactive Seek Bar (Tap & Slide)
-              SliderTheme(
-                data: SliderTheme.of(context).copyWith(
-                  trackHeight: 5.0,
-                  trackShape: const RoundedRectSliderTrackShape(),
-                  activeTrackColor: scheme.primary,
-                  inactiveTrackColor: scheme.surfaceContainerHighest,
-                  thumbColor: scheme.primary,
-                  thumbShape: const RoundSliderThumbShape(
-                    enabledThumbRadius: 6.5,
-                    pressedElevation: 4.0,
-                  ),
-                  overlayColor: scheme.primary.withValues(alpha: 0.16),
-                  overlayShape: const RoundSliderOverlayShape(
-                    overlayRadius: 12.0,
-                  ),
-                ),
-                child: SizedBox(
-                  height: 22,
-                  child: Slider(
-                    value: currentMs,
-                    min: 0.0,
-                    max: maxMs,
-                    allowedInteraction: SliderInteraction.tapAndSlide,
-                    onChanged: track.duration.inMilliseconds > 0
-                        ? (val) =>
-                              onScrubUpdate(Duration(milliseconds: val.round()))
-                        : null,
-                    onChangeEnd: track.duration.inMilliseconds > 0
-                        ? (val) => onSeekSelected(
-                            Duration(milliseconds: val.round()),
-                          )
-                        : null,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 2),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    formattedLivePosition,
-                    style: textTheme.labelSmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontFeatures: const [ui.FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  Text(
-                    track.formattedDuration,
-                    style: textTheme.labelSmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontFeatures: const [ui.FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
+              // Material Design 3 Interactive Seek Bar (Tap & Slide).
+              // Isolated so the per-frame position only repaints this row.
+              _LiveSeekRow(
+                track: track,
+                live: live,
+                onScrubUpdate: onScrubUpdate,
+                onSeekSelected: onSeekSelected,
               ),
             ],
           ),
@@ -889,112 +1084,327 @@ class _FloatingTrackIsland extends StatelessWidget {
   }
 }
 
-class _WordByWordActiveLine extends StatelessWidget {
-  final LyricLine line;
-  final Duration livePosition;
-  final double fontSize;
-  final bool isRtl;
-  final bool isCenter;
-  final ValueChanged<Duration>? onWordTap;
+/// Seek bar + elapsed/total labels. Listens to the live position directly so
+/// playback ticking never rebuilds the rest of the island (art, titles,
+/// buttons) 60 times a second.
+class _LiveSeekRow extends StatelessWidget {
+  final TrackInfo track;
+  final ValueListenable<Duration> live;
+  final ValueChanged<Duration> onScrubUpdate;
+  final ValueChanged<Duration> onSeekSelected;
 
-  const _WordByWordActiveLine({
-    required this.line,
-    required this.livePosition,
-    required this.fontSize,
-    this.isRtl = false,
-    this.isCenter = false,
-    this.onWordTap,
+  const _LiveSeekRow({
+    required this.track,
+    required this.live,
+    required this.onScrubUpdate,
+    required this.onSeekSelected,
   });
+
+  static String _format(Duration d) {
+    final min = d.inMinutes;
+    final sec = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$min:$sec';
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    final maxMs = track.duration.inMilliseconds > 0
+        ? track.duration.inMilliseconds.toDouble()
+        : 1.0;
+    final seekEnabled = track.duration.inMilliseconds > 0;
+
+    final labelStyle = textTheme.labelSmall?.copyWith(
+      color: scheme.onSurfaceVariant,
+      fontFeatures: const [ui.FontFeature.tabularFigures()],
+    );
+
+    return Column(
+      children: [
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 5.0,
+            trackShape: const RoundedRectSliderTrackShape(),
+            activeTrackColor: scheme.primary,
+            inactiveTrackColor: scheme.surfaceContainerHighest,
+            thumbColor: scheme.primary,
+            thumbShape: const RoundSliderThumbShape(
+              enabledThumbRadius: 6.5,
+              pressedElevation: 4.0,
+            ),
+            overlayColor: scheme.primary.withValues(alpha: 0.16),
+            overlayShape: const RoundSliderOverlayShape(overlayRadius: 12.0),
+          ),
+          child: SizedBox(
+            height: 22,
+            child: ValueListenableBuilder<Duration>(
+              valueListenable: live,
+              builder: (context, position, _) => Slider(
+                value: position.inMilliseconds.toDouble().clamp(0.0, maxMs),
+                min: 0.0,
+                max: maxMs,
+                allowedInteraction: SliderInteraction.tapAndSlide,
+                onChanged: seekEnabled
+                    ? (val) =>
+                          onScrubUpdate(Duration(milliseconds: val.round()))
+                    : null,
+                onChangeEnd: seekEnabled
+                    ? (val) =>
+                          onSeekSelected(Duration(milliseconds: val.round()))
+                    : null,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 2),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            ValueListenableBuilder<Duration>(
+              valueListenable: live,
+              builder: (context, position, _) =>
+                  Text(_format(position), style: labelStyle),
+            ),
+            Text(track.formattedDuration, style: labelStyle),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// Position-independent facts about one word's animation slot.
+///
+/// These only depend on the parsed line and the display settings, so they are
+/// computed once per line instead of once per lyric frame (~30/s).
+class _WordSlot {
+  const _WordSlot({
+    required this.start,
+    required this.durationMs,
+    required this.letters,
+    required this.letterStarts,
+    required this.letterWindowMs,
+    required this.displayText,
+    required this.isLast,
+    required this.tapAt,
+  });
+
+  final Duration start;
+  final double durationMs;
+
+  /// Empty when the word renders as a single unit: RTL or combining/astral
+  /// text (splitting would break cursive joining), or "Animate letters" off.
+  final List<String> letters;
+
+  /// When each letter's swell starts, relative to [start].
+  final List<double> letterStarts;
+  final double letterWindowMs;
+
+  final String displayText;
+  final bool isLast;
+  final Duration tapAt;
+
+  bool get splitsLetters => letters.isNotEmpty;
+
+  /// Traveling letter emphasis: ONE letter at a time swells to 1.2x while the
+  /// word's other letters stay at their normal size. The emphasis rides the
+  /// fill sweep — letter i is the highlight when the sweep edge crosses its
+  /// slice, swelling up and relaxing over a ~2-slice window, so the bump
+  /// travels through the word and exits exactly as the word completes.
+  /// Paint-only: layout boxes never change.
+  double grow(int index, int elapsedMs) {
+    if (!splitsLetters || elapsedMs <= 0 || elapsedMs >= durationMs) {
+      return 1.0;
+    }
+    final t = ((elapsedMs - letterStarts[index]) / letterWindowMs).clamp(
+      0.0,
+      1.0,
+    );
+    if (t <= 0.0 || t >= 1.0) return 1.0;
+    return 1.0 + 0.20 * math.sin(t * math.pi);
+  }
+}
+
+class _WordByWordActiveLine extends StatefulWidget {
+  final LyricLine line;
+  final ValueListenable<Duration> live;
+  final double fontSize;
+  final bool isRtl;
+  final bool isCenter;
+  final bool perLetterAnimation;
+  final ValueChanged<Duration>? onWordTap;
+
+  const _WordByWordActiveLine({
+    required this.line,
+    required this.live,
+    required this.fontSize,
+    this.isRtl = false,
+    this.isCenter = false,
+    this.perLetterAnimation = true,
+    this.onWordTap,
+  });
+
+  @override
+  State<_WordByWordActiveLine> createState() => _WordByWordActiveLineState();
+}
+
+class _WordByWordActiveLineState extends State<_WordByWordActiveLine> {
+  List<_WordSlot> _slots = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _buildSlots();
+  }
+
+  @override
+  void didUpdateWidget(covariant _WordByWordActiveLine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.line != widget.line ||
+        oldWidget.fontSize != widget.fontSize ||
+        oldWidget.isRtl != widget.isRtl ||
+        oldWidget.perLetterAnimation != widget.perLetterAnimation) {
+      _buildSlots();
+    }
+  }
+
+  void _buildSlots() {
+    final line = widget.line;
+    final words = line.words;
+    final count = words.length;
+    if (count == 0) {
+      _slots = const [];
+      return;
+    }
+
+    // Word slots: eLRC words carry their own <start>-<end> times. When they
+    // don't (endTime <= startTime) or all pile up at the line start (plain
+    // [mm:ss] LRC with inline tags), synthesize equal sequential windows
+    // across the line, so words fill one after another instead of every slot
+    // expiring at once and the whole line snapping to primary and bunching
+    // together.
+    var allDegenerate = true;
+    for (final word in words) {
+      if ((word.endTime - word.startTime).inMilliseconds > 0) {
+        allDegenerate = false;
+        break;
+      }
+    }
+
+    final lineEndMs = (line.endTime - line.startTime).inMilliseconds.toDouble();
+    final usableMs = lineEndMs > 0
+        ? lineEndMs
+        : math.max(count * 350.0, 1500.0);
+
+    final slots = <_WordSlot>[];
+    for (var i = 0; i < count; i++) {
+      final word = words[i];
+      var slotStart = word.startTime;
+      var slotMs = (word.endTime - word.startTime).inMilliseconds.toDouble();
+      if (allDegenerate) {
+        slotMs = usableMs / count;
+        slotStart =
+            line.startTime + Duration(milliseconds: (slotMs * i).round());
+      } else if (slotMs <= 0) {
+        slotMs = 1;
+      }
+
+      // No trailing space on the last word: it would widen the centered line
+      // with invisible width the inactive rendering doesn't have.
+      final isLast = i == count - 1;
+      final coreText = word.text.trimRight();
+      final displayText = isLast
+          ? coreText
+          : (word.text.endsWith(' ') ? word.text : '${word.text} ');
+
+      final canSplit =
+          widget.perLetterAnimation &&
+          !widget.isRtl &&
+          coreText.isNotEmpty &&
+          !coreText.runes.any(
+            (r) =>
+                (r >= 0x0300 && r <= 0x036F) || // combining marks
+                r == 0x200C || // ZWNJ
+                r == 0x200D || // ZWJ
+                (r >= 0xFE00 && r <= 0xFE0F) || // variation selectors
+                (r >= 0xFE20 && r <= 0xFE2F) || // combining half marks
+                r > 0xFFFF, // astral plane (emoji, etc.)
+          );
+      if (!canSplit) {
+        slots.add(
+          _WordSlot(
+            start: slotStart,
+            durationMs: slotMs,
+            letters: const [],
+            letterStarts: const [],
+            letterWindowMs: 0,
+            displayText: displayText,
+            isLast: isLast,
+            tapAt: word.startTime,
+          ),
+        );
+        continue;
+      }
+
+      final letters = coreText.runes.map(String.fromCharCode).toList();
+      // Swell window per letter: two slices wide, but never long enough that
+      // the last swell outlives the word.
+      final windowMs = math.min(
+        math.max(slotMs / letters.length * 2, 240.0),
+        slotMs * 0.7,
+      );
+      final last = letters.length - 1;
+      slots.add(
+        _WordSlot(
+          start: slotStart,
+          durationMs: slotMs,
+          letters: letters,
+          // Spread the starts so the last letter's swell finishes right as the
+          // word ends (no snap on exit); with one letter it spans the word.
+          letterStarts: [
+            for (var l = 0; l <= last; l++)
+              if (last > 0) (slotMs - windowMs) * l / last else 0.0,
+          ],
+          letterWindowMs: windowMs,
+          displayText: displayText,
+          isLast: isLast,
+          tapAt: word.startTime,
+        ),
+      );
+    }
+    _slots = slots;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Duration>(
+      valueListenable: widget.live,
+      builder: (context, livePosition, _) => _render(context, livePosition),
+    );
+  }
+
+  Widget _render(BuildContext context, Duration livePosition) {
+    final scheme = Theme.of(context).colorScheme;
+    final isRtl = widget.isRtl;
     final baseStyle = Theme.of(context).textTheme.headlineSmall?.copyWith(
       fontFamily: isRtl ? 'Vazirmatn' : null,
       fontWeight: FontWeight.w800,
       height: 1.35,
-      fontSize: fontSize,
+      fontSize: widget.fontSize,
     );
 
     final content = Wrap(
       // Still useful for multi-run lines: centers shorter runs
       // relative to the widest run.
-      alignment: WrapAlignment.start,
+      alignment: widget.isCenter ? WrapAlignment.center : WrapAlignment.start,
       spacing: 0,
       runSpacing: 6,
-      children: line.words.map((word) {
-        final totalMs = (word.endTime - word.startTime).inMilliseconds.clamp(
-          1,
-          60000,
-        );
-        final elapsedMs = (livePosition - word.startTime).inMilliseconds;
-        final progress = (elapsedMs / totalMs).clamp(0.0, 1.0);
-        final isCurrentlySinging = progress > 0.0 && progress < 1.0;
-        final verticalOffset = isCurrentlySinging ? -3.0 : 0.0;
-
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onWordTap != null ? () => onWordTap!(word.startTime) : null,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 120),
-            transform: Matrix4.translationValues(0, verticalOffset, 0),
-            child: progress <= 0.0
-                ? Text(
-                    word.text.endsWith(' ') ? word.text : '${word.text} ',
-                    style: baseStyle?.copyWith(
-                      color: scheme.onSurface.withValues(alpha: 0.35),
-                    ),
-                  )
-                : progress >= 1.0
-                ? Text(
-                    word.text.endsWith(' ') ? word.text : '${word.text} ',
-                    style: baseStyle?.copyWith(
-                      color: scheme.primary,
-                      shadows: [
-                        Shadow(
-                          color: scheme.primary.withValues(alpha: 0.45),
-                          blurRadius: 16,
-                        ),
-                      ],
-                    ),
-                    textAlign: isCenter ? TextAlign.center : null,
-                  )
-                : ShaderMask(
-                    blendMode: BlendMode.srcIn,
-                    shaderCallback: (bounds) {
-                      return LinearGradient(
-                        begin: isRtl
-                            ? Alignment.centerRight
-                            : Alignment.centerLeft,
-                        end: isRtl
-                            ? Alignment.centerLeft
-                            : Alignment.centerRight,
-                        stops: [
-                          (progress - 0.03).clamp(0.0, 1.0),
-                          (progress + 0.03).clamp(0.0, 1.0),
-                        ],
-                        colors: [
-                          scheme.primary,
-                          scheme.onSurface.withValues(alpha: 0.35),
-                        ],
-                      ).createShader(bounds);
-                    },
-                    child: Text(
-                      word.text.endsWith(' ') ? word.text : '${word.text} ',
-                      style: baseStyle?.copyWith(
-                        color: Colors.white,
-                        shadows: [
-                          Shadow(
-                            color: scheme.primary.withValues(alpha: 0.45),
-                            blurRadius: 16,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-          ),
-        );
-      }).toList(),
+      children: [
+        for (final slot in _slots)
+          _buildWord(slot, livePosition, scheme, baseStyle),
+      ],
     );
 
     return Directionality(
@@ -1002,7 +1412,185 @@ class _WordByWordActiveLine extends StatelessWidget {
       // Center expands to the parent's width when it's bounded, giving the
       // Wrap a full-width area to center within. When uncentered, the Wrap
       // is returned unchanged.
-      child: /*isCenter ? Center(child: content) :*/ content,
+      child: widget.isCenter ? Center(child: content) : content,
+    );
+  }
+
+  Widget _buildWord(
+    _WordSlot slot,
+    Duration livePosition,
+    ColorScheme scheme,
+    TextStyle? baseStyle,
+  ) {
+    final elapsedMs = (livePosition - slot.start).inMilliseconds;
+    final progress = (elapsedMs / slot.durationMs).clamp(0.0, 1.0);
+
+    Widget styledText(String text, {required bool dim, required bool fill}) {
+      return Text(
+        text,
+        style: baseStyle?.copyWith(
+          color: dim
+              ? scheme.onSurface.withValues(alpha: 0.35)
+              : (fill ? Colors.white : scheme.primary),
+          shadows: dim
+              ? null
+              : [
+                  Shadow(
+                    color: scheme.primary.withValues(alpha: 0.45),
+                    blurRadius: fill ? 14 : 16,
+                  ),
+                ],
+        ),
+      );
+    }
+
+    // A letter that isn't swelling is returned untransformed: at rest a
+    // Transform is a whole render object for nothing.
+    Widget letter(int index, {required bool dim}) {
+      final text = styledText(slot.letters[index], dim: dim, fill: false);
+      final grow = slot.grow(index, elapsedMs);
+      if (grow == 1.0) return text;
+      return Transform.scale(
+        scale: grow,
+        alignment: Alignment.bottomCenter,
+        child: text,
+      );
+    }
+
+    Widget letterRow({required bool dim}) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < slot.letters.length; i++) letter(i, dim: dim),
+        if (!slot.isLast) Text(' ', style: baseStyle),
+      ],
+    );
+
+    final wordChild = progress <= 0.0
+        ? (slot.splitsLetters
+              ? letterRow(dim: true)
+              : styledText(slot.displayText, dim: true, fill: false))
+        : progress >= 1.0
+        ? (slot.splitsLetters
+              ? letterRow(dim: false)
+              : styledText(slot.displayText, dim: false, fill: false))
+        : ShaderMask(
+            blendMode: BlendMode.srcIn,
+            shaderCallback: (bounds) {
+              return LinearGradient(
+                begin: widget.isRtl
+                    ? Alignment.centerRight
+                    : Alignment.centerLeft,
+                end: widget.isRtl
+                    ? Alignment.centerLeft
+                    : Alignment.centerRight,
+                stops: [
+                  (progress - 0.03).clamp(0.0, 1.0),
+                  (progress + 0.03).clamp(0.0, 1.0),
+                ],
+                colors: [
+                  scheme.primary,
+                  scheme.onSurface.withValues(alpha: 0.35),
+                ],
+              ).createShader(bounds);
+            },
+            // One sweep across the whole word; the enlarged letters scale
+            // underneath it, so the fill edge stays smooth.
+            child: slot.splitsLetters
+                ? letterRow(dim: false)
+                : styledText(slot.displayText, dim: false, fill: true),
+          );
+
+    // The active word itself stays perfectly still: the traveling letter
+    // swell carries the animation, so there is no hop/shake.
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onWordTap != null
+          ? () => widget.onWordTap!(slot.tapAt)
+          : null,
+      child: wordChild,
+    );
+  }
+}
+
+/// Three dots for instrumental/empty lines. Each dot lights up and swells
+/// to 1.2x in sequence — exactly like the per-letter animation — with the
+/// swell timed to the length of the wait, so the third dot finishes its
+/// bounce precisely when the next line is due. Paint-only transforms, so
+/// the line never shifts (centered lyrics included).
+class _InstrumentDots extends StatelessWidget {
+  final Duration gap;
+  final ValueListenable<Duration> live;
+  final Duration lineStart;
+  final double fontSize;
+
+  const _InstrumentDots({
+    required this.gap,
+    required this.live,
+    required this.lineStart,
+    required this.fontSize,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Duration>(
+      valueListenable: live,
+      builder: (context, livePosition, _) => _build(context, livePosition),
+    );
+  }
+
+  Widget _build(BuildContext context, Duration livePosition) {
+    final scheme = Theme.of(context).colorScheme;
+    const dotCount = 3;
+    final gapMs = gap.inMilliseconds > 0
+        ? gap.inMilliseconds.toDouble()
+        : 3000.0;
+    final elapsedMs = (livePosition - lineStart).inMilliseconds.toDouble();
+    // Gradient sweep across all three dots, timed to the wait: the fill
+    // edge (primary -> dim, same band style as the lyric sweep) crosses
+    // dot i at its slot, so all three are filled exactly when the gap ends.
+    final progress = (elapsedMs / gapMs).clamp(0.0, 1.0);
+    // Pop window per dot: two slots, floored at 240ms for fast gaps and
+    // capped at 1100ms so long waits still read as distinct beats rather
+    // than one long mush; spacing spreads the three across the full gap.
+    final slotMs = gapMs / dotCount;
+    final windowMs = (slotMs * 1.3).clamp(240.0, gapMs);
+
+    Widget dot(int i) {
+      // Pop starts at the dot's slot, so its peak lands as the gradient
+      // fill edge reaches it — one beat per dot across the whole gap. The
+      // last pop is clamped to finish with the gap so it never snaps off.
+      final startMs = slotMs * i;
+      final window = math.min(windowMs, gapMs - startMs);
+      final t = ((elapsedMs - startMs) / window).clamp(0.0, 1.0);
+      final bump = (t <= 0 || t >= 1) ? 0.0 : math.sin(t * math.pi);
+
+      return Transform.scale(
+        scale: 1.0 + 0.25 * bump,
+        alignment: Alignment.center,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Icon(Icons.circle, size: fontSize * 0.34, color: Colors.white),
+        ),
+      );
+    }
+
+    return ShaderMask(
+      blendMode: BlendMode.srcIn,
+      shaderCallback: (bounds) {
+        return LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          stops: [
+            (progress - 0.06).clamp(0.0, 1.0),
+            (progress + 0.06).clamp(0.0, 1.0),
+          ],
+          colors: [scheme.primary, scheme.onSurface.withValues(alpha: 0.35)],
+        ).createShader(bounds);
+      },
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: List.generate(dotCount, dot),
+      ),
     );
   }
 }

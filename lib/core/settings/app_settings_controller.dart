@@ -85,6 +85,8 @@ class AppSettingsController extends ChangeNotifier {
   bool _blurInactiveLyrics = true;
 
   bool _centerLyrics = false;
+  bool _keepScreenAwake = false;
+  bool _animateLetters = true;
 
   // Floating Overlay Customization
   OverlayShape _overlayShape = OverlayShape.rounded;
@@ -136,6 +138,8 @@ class AppSettingsController extends ChangeNotifier {
   int get overlaySizeRevision => _overlaySizeRevision;
 
   bool get centerLyrics => _centerLyrics;
+  bool get keepScreenAwake => _keepScreenAwake;
+  bool get animateLetters => _animateLetters;
 
   String? get skippedUpdateVersion => _skippedUpdateVersion;
 
@@ -291,6 +295,8 @@ class AppSettingsController extends ChangeNotifier {
           (map['preferStandardLrcOverElrc'] as bool?) ??
           _preferStandardLrcOverElrc;
       _centerLyrics = (map['centerLyrics'] as bool?) ?? _centerLyrics;
+      _keepScreenAwake = (map['keepScreenAwake'] as bool?) ?? _keepScreenAwake;
+      _animateLetters = (map['animateLetters'] as bool?) ?? _animateLetters;
       notifyListeners();
     } catch (_) {}
   }
@@ -320,6 +326,8 @@ class AppSettingsController extends ChangeNotifier {
         'preferLocalLrcFirst': _preferLocalLrcFirst,
         'preferStandardLrcOverElrc': _preferStandardLrcOverElrc,
         'centerLyrics': _centerLyrics,
+        'animateLetters': _animateLetters,
+        'keepScreenAwake': _keepScreenAwake,
       };
       await _methodChannel.invokeMethod('saveSettings', {
         'json': jsonEncode(data),
@@ -503,6 +511,18 @@ class AppSettingsController extends ChangeNotifier {
 
   void setCenterLyrics(bool value) {
     _centerLyrics = value;
+    notifyListeners();
+    _saveSettings();
+  }
+
+  void setKeepScreenAwake(bool value) {
+    _keepScreenAwake = value;
+    notifyListeners();
+    _saveSettings();
+  }
+
+  void setAnimateLetters(bool value) {
+    _animateLetters = value;
     notifyListeners();
     _saveSettings();
   }

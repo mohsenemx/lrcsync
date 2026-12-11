@@ -37,6 +37,7 @@ dependencies:
   package_info_plus: ^10.2.2
   flutter_overlay_window: ^1.0.2
   bring_app_to_foreground: ^0.1.4
+  wakelock_plus: ^1.8.2
 
 dev_dependencies:
   flutter_launcher_icons: ^0.14.4

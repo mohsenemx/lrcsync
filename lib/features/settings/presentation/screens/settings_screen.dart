@@ -305,6 +305,16 @@ class _CustomizationSubpage extends StatelessWidget {
                         onChanged: settings.setCenterLyrics,
                       ),
                       const SizedBox(height: 12),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Animate Letters'),
+                        subtitle: const Text(
+                          'Letters grow one by one in word-by-word lyrics',
+                        ),
+                        value: settings.animateLetters,
+                        onChanged: settings.setAnimateLetters,
+                      ),
+                      const SizedBox(height: 12),
                       Text('App Font', style: textTheme.titleSmall),
 
                       const SizedBox(height: 10),
@@ -439,6 +449,23 @@ class _BehaviorSubpage extends StatelessWidget {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              const _SectionHeader(title: 'General Behavior'),
+              Card(
+                child: Column(
+                  children: [
+                    SwitchListTile(
+                      title: const Text('Keep screen awake'),
+                      subtitle: const Text(
+                        'Prevent the screen from turning off when on Live Lyrics page',
+                      ),
+                      value: settings.keepScreenAwake,
+                      onChanged: settings.setKeepScreenAwake,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+
               const _SectionHeader(title: 'Format & Fetching Behavior'),
               Card(
                 child: Column(

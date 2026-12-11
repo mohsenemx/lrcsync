@@ -65,9 +65,21 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
   String? _lastRawLrc;
   ParsedLyrics? _parsedLyrics;
 
+  // MaterialApp needs both themes every build; rebuilding ThemeData per lyric
+  // frame dominated the overlay isolate's frame time.
+  ThemeData? _lightTheme;
+  ThemeData? _darkTheme;
+  int _lightThemeSignature = -1;
+  int _darkThemeSignature = -1;
+
   Duration _livePosition = Duration.zero;
   int _activeLineIndex = -1;
   int _slideDirection = 1;
+
+  // The overlay is a second isolate with its own raster surface: publishing at
+  // ~30 fps looks identical to 60 and halves both rebuild and repaint cost.
+  static const int _republishStepMs = 33;
+  int _lastPaintedMs = -999999;
 
   // Auto-close liveness check when current song ends
   DateTime? _lastMainReplyAt;
@@ -313,6 +325,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
 
         final updatedPos = _estimateLivePosition();
         _livePosition = updatedPos;
+        _lastPaintedMs = updatedPos.inMilliseconds;
         final parsed = _parsedLyrics;
         if (parsed != null && parsed.syncType != LyricsSyncType.plain) {
           int idx = -1;
@@ -390,8 +403,16 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
       }
     }
 
+    // Nothing visible moves unless the line changed or the fill advanced by a
+    // frame's worth of travel, so skip the rebuild otherwise. Paused overlays
+    // stop repainting entirely.
+    final indexChanged = newActiveIndex != _activeLineIndex;
+    final travelled = (newPos.inMilliseconds - _lastPaintedMs).abs();
+    if (!indexChanged && travelled < _republishStepMs) return;
+    _lastPaintedMs = newPos.inMilliseconds;
+
     setState(() {
-      if (newActiveIndex != _activeLineIndex && _activeLineIndex != -1) {
+      if (indexChanged && _activeLineIndex != -1) {
         _slideDirection = newActiveIndex > _activeLineIndex ? 1 : -1;
       }
       _livePosition = newPos;
@@ -407,6 +428,22 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     ColorScheme? dynamicScheme,
     Brightness brightness,
   ) {
+    // The overlay rebuilds on every lyric frame, inside its own isolate, and
+    // ThemeData is one of the heaviest objects in the framework (it derives a
+    // full component theme graph). Reuse it unless an input actually changed.
+    final signature = Object.hash(
+      brightness,
+      _useDynamicColor,
+      _seedColor,
+      _amoledDark,
+      _appFont,
+      dynamicScheme,
+    );
+    final isDark = brightness == Brightness.dark;
+    final cached = isDark ? _darkTheme : _lightTheme;
+    final cachedSignature = isDark ? _darkThemeSignature : _lightThemeSignature;
+    if (cached != null && cachedSignature == signature) return cached;
+
     ColorScheme scheme = (_useDynamicColor && dynamicScheme != null)
         ? dynamicScheme
         : ColorScheme.fromSeed(seedColor: _seedColor, brightness: brightness);
@@ -418,12 +455,21 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
       );
     }
 
-    return ThemeData(
+    final theme = ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
       fontFamily: _appFont.fontFamily,
       fontFamilyFallback: const ['Vazirmatn'],
     );
+
+    if (isDark) {
+      _darkTheme = theme;
+      _darkThemeSignature = signature;
+    } else {
+      _lightTheme = theme;
+      _lightThemeSignature = signature;
+    }
+    return theme;
   }
 
   Color _resolveCardBackground(ColorScheme scheme, bool isDark) {
