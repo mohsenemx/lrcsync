@@ -40,6 +40,10 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
 
   Duration? _draggingPosition;
   int _activeLineIndex = -1;
+
+  // Bumped whenever the sung line actually moves; the background turns each bump
+  // into one soft swell.
+  int _pulseToken = 0;
   String? _lastAutoFetchedTrackKey;
   String? _lastLiveTrackKey;
   List<GlobalKey> _lineKeys = [];
@@ -241,7 +245,10 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     _publishPosition(newPos);
 
     if (newActiveIndex != _activeLineIndex) {
-      setState(() => _activeLineIndex = newActiveIndex);
+      setState(() {
+        _activeLineIndex = newActiveIndex;
+        _pulseToken++;
+      });
       if (_draggingPosition == null && newActiveIndex >= 0) {
         _scrollToActiveLine(newActiveIndex);
       }
@@ -304,7 +311,10 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     _publishPosition(target, force: true);
     setState(() {
       _scrollToActiveLine(lineIndex);
-      _activeLineIndex = lineIndex;
+      if (_activeLineIndex != lineIndex) {
+        _activeLineIndex = lineIndex;
+        _pulseToken++;
+      }
     });
   }
 
@@ -325,7 +335,10 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     _publishPosition(target, force: true);
     setState(() {
       _draggingPosition = null;
-      _activeLineIndex = targetLineIndex;
+      if (_activeLineIndex != targetLineIndex) {
+        _activeLineIndex = targetLineIndex;
+        _pulseToken++;
+      }
     });
 
     if (targetLineIndex >= 0) {
@@ -393,6 +406,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
               _AnimatedCoverBlobsBackground(
                 artBytes: track.artBytes,
                 isPlaying: track.isPlaying,
+                pulseToken: _pulseToken,
                 animating: widget.isActive && _appVisible,
               ),
 
@@ -634,6 +648,10 @@ class _AnimatedCoverBlobsBackground extends StatefulWidget {
   final Uint8List? artBytes;
   final bool isPlaying;
 
+  /// Bumped by the parent every time the sung line changes; each bump fires one
+  /// soft swell through the blob field.
+  final int pulseToken;
+
   /// False while the page is hidden or the app is backgrounded: the blob field
   /// is kept at its last frame instead of burning a full-screen blur on 60
   /// invisible seconds.
@@ -642,6 +660,7 @@ class _AnimatedCoverBlobsBackground extends StatefulWidget {
   const _AnimatedCoverBlobsBackground({
     required this.artBytes,
     required this.isPlaying,
+    required this.pulseToken,
     this.animating = true,
   });
 
@@ -663,10 +682,18 @@ class _AnimatedCoverBlobsBackgroundState
   static const double _cycleSeconds = 28.0;
   static const double _blurSigma = 55;
 
+  /// How fast a line-change swell relaxes (per second of elapsed time).
+  static const double _pulseDecay = 2.2;
+
   late final Ticker _ticker;
   final ValueNotifier<double> _phase = ValueNotifier(0.0);
 
   int _lastPaintMs = 0;
+
+  // 0..1 line-change swell. A plain field, not a notifier: it only ever changes
+  // while the ticker is already publishing _phase, or inside didUpdateWidget
+  // where the surrounding rebuild repaints it anyway.
+  double _pulse = 0.0;
   ui.ImageFilter? _blur;
   List<Color> _palette = [];
 
@@ -704,6 +731,13 @@ class _AnimatedCoverBlobsBackgroundState
     final drift = widget.isPlaying ? 1.0 : 0.35;
     _phase.value =
         (_phase.value + (sincePaint / 1000.0) / _cycleSeconds * drift) % 1.0;
+
+    // A line-change swell relaxes exponentially; snapping to zero below a
+    // threshold keeps it from wobbling the field forever.
+    if (_pulse > 0) {
+      final next = _pulse * math.exp(-(sincePaint / 1000.0) * _pulseDecay);
+      _pulse = next < 0.01 ? 0.0 : next;
+    }
   }
 
   @override
@@ -711,6 +745,11 @@ class _AnimatedCoverBlobsBackgroundState
     super.didUpdateWidget(oldWidget);
     if (oldWidget.artBytes != widget.artBytes) {
       _extractPalette(widget.artBytes);
+      // A new song is a new scene: swell in fresh rather than carrying over the
+      // old palette's momentum.
+      _pulse = widget.animating ? 1.0 : 0.0;
+    } else if (oldWidget.pulseToken != widget.pulseToken && widget.animating) {
+      _pulse = 1.0;
     }
     if (oldWidget.animating != widget.animating) {
       if (widget.animating) {
@@ -809,6 +848,7 @@ class _AnimatedCoverBlobsBackgroundState
               builder: (context, _) => CustomPaint(
                 painter: _ColorBlobsPainter(
                   phase: _phase.value,
+                  pulse: _pulse,
                   colors: colors,
                   isDark: isDark,
                 ),
@@ -846,11 +886,16 @@ class _AnimatedCoverBlobsBackgroundState
 
 class _ColorBlobsPainter extends CustomPainter {
   final double phase;
+
+  /// 0..1 swell fired when the sung line changes, so the field breathes with
+  /// the lyric rather than only with its own clock.
+  final double pulse;
   final List<Color> colors;
   final bool isDark;
 
   const _ColorBlobsPainter({
     required this.phase,
+    required this.pulse,
     required this.colors,
     required this.isDark,
   });
@@ -872,22 +917,36 @@ class _ColorBlobsPainter extends CustomPainter {
     [0.45, 0.50, 0.12, 0.16, 1, 1, 2.7, 0.6, 1.65, 1, 1.6, 0.45],
   ];
 
+  /// Drifting glints — [ax, ay, ampX, ampY, hx, hy, px, py, radius, alpha].
+  /// They ride higher harmonics than the pools, so they cross the field faster:
+  /// blurred to a soft glow that reads as depth and keeps the surface moving
+  /// even where a big pool has barely shifted.
+  static const List<List<double>> _motes = [
+    [0.18, 0.24, 0.26, 0.20, 3, 2, 0.4, 2.2, 0.215, 0.46],
+    [0.86, 0.34, 0.20, 0.26, 2, 3, 1.7, 4.1, 0.185, 0.40],
+    [0.30, 0.80, 0.24, 0.16, 4, 3, 2.8, 0.9, 0.170, 0.36],
+    [0.68, 0.60, 0.20, 0.22, 3, 5, 5.0, 3.1, 0.200, 0.32],
+    [0.46, 0.14, 0.28, 0.12, 2, 3, 3.6, 1.4, 0.160, 0.42],
+    [0.80, 0.88, 0.22, 0.18, 5, 4, 1.1, 5.3, 0.190, 0.34],
+  ];
+
   @override
   void paint(Canvas canvas, Size size) {
     final t = phase * 2 * math.pi;
     final shortest = size.shortestSide;
     final colorCount = colors.length;
+    if (colorCount == 0) return;
 
     // The whole field sways a few degrees, so no two sweeps cross alike.
     final cx = size.width / 2;
     final cy = size.height / 2;
     canvas.translate(cx, cy);
-    canvas.rotate(0.08 * math.sin(t));
+    canvas.rotate(0.08 * math.sin(t) + 0.03 * math.sin(3 * t + 1.2));
     canvas.translate(-cx, -cy);
 
     final paint = Paint()
       ..blendMode = isDark ? BlendMode.screen : BlendMode.srcOver;
-    final baseAlpha = isDark ? 0.55 : 0.42;
+    final baseAlpha = (isDark ? 0.55 : 0.42) * (1.0 + 0.16 * pulse);
 
     for (var i = 0; i < _recipes.length; i++) {
       final r = _recipes[i];
@@ -897,10 +956,15 @@ class _ColorBlobsPainter extends CustomPainter {
         size.height * (r[1] + r[3] * math.cos(r[5] * t + r[7])),
       );
 
-      // Slow breathing keeps each blob from looking like a rigid disc.
+      // Slow breathing keeps each blob from looking like a rigid disc, and the
+      // stretch + turn make it a soft ellipse that rolls as it travels.
       final radius =
-          shortest * r[8] * (1.0 + 0.14 * math.sin(r[9] * t + r[10]));
-      final alpha = baseAlpha * r[11];
+          shortest *
+          r[8] *
+          (1.0 + 0.14 * math.sin(r[9] * t + r[10])) *
+          (1.0 + 0.06 * pulse);
+      final stretch = 1.0 + 0.20 * math.sin(2 * t + i * 2.3);
+      final spin = 0.45 * math.sin(r[5] * t + r[6]);
 
       // Neighbouring cover colours melt into one another over time, so the
       // palette itself drifts instead of sitting static for the whole song.
@@ -914,9 +978,19 @@ class _ColorBlobsPainter extends CustomPainter {
       // A touch of white in the core turns overlapping blobs into light
       // rather than paint.
       final core = isDark ? Color.lerp(color, Colors.white, 0.22)! : color;
+      final alpha =
+          baseAlpha * r[11] * (1.0 + 0.12 * math.sin(3 * t + i * 1.9));
 
+      canvas.save();
+      canvas.translate(center.dx, center.dy);
+      canvas.rotate(spin);
+      canvas.scale(stretch, 1.0 / stretch);
+
+      // The hot spot orbits inside the blob, so the light looks directional
+      // and keeps shifting even when the centre has barely moved.
+      final focal = Offset.fromDirection(radius * 0.30, 2 * t + i * 1.1);
       paint.shader = ui.Gradient.radial(
-        center,
+        Offset.zero,
         radius,
         [
           core.withValues(alpha: alpha),
@@ -925,15 +999,69 @@ class _ColorBlobsPainter extends CustomPainter {
           color.withValues(alpha: 0.0),
         ],
         const [0.0, 0.34, 0.72, 1.0],
+        TileMode.clamp,
+        null,
+        focal,
       );
 
+      canvas.drawCircle(Offset.zero, radius, paint);
+      canvas.restore();
+    }
+
+    // Glints: fast enough to notice as motion, faint enough to never read as
+    // speckle under the blur.
+    for (var i = 0; i < _motes.length; i++) {
+      final m = _motes[i];
+      final center = Offset(
+        size.width * (m[0] + m[2] * math.sin(m[4] * t + m[6])),
+        size.height * (m[1] + m[3] * math.cos(m[5] * t + m[7])),
+      );
+      final radius =
+          shortest *
+          m[8] *
+          (1.0 + 0.30 * math.sin(2 * t + i * 2.7)) *
+          (1.0 + 0.25 * pulse);
+      final tint = Color.lerp(
+        colors[i % colorCount],
+        Colors.white,
+        isDark ? 0.45 : 0.15,
+      )!;
+      final alpha = (isDark ? 0.90 : 0.75) * m[9] * (1.0 + 0.45 * pulse);
+
+      paint.shader = ui.Gradient.radial(
+        center,
+        radius,
+        [
+          tint.withValues(alpha: alpha),
+          tint.withValues(alpha: alpha * 0.45),
+          tint.withValues(alpha: 0.0),
+        ],
+        const [0.0, 0.45, 1.0],
+      );
       canvas.drawCircle(center, radius, paint);
     }
+
+    // One wide, very faint sweep crossing the field: the cover colours brighten
+    // as it passes, which reads as movement even where a pool stands still.
+    final sweep = 0.5 + 0.5 * math.sin(2 * t + 0.8);
+    final sx = size.width * (-0.4 + 1.8 * sweep);
+    final sheen = isDark
+        ? Colors.white.withValues(alpha: 0.07)
+        : colors[0].withValues(alpha: 0.13);
+    paint.blendMode = isDark ? BlendMode.screen : BlendMode.srcOver;
+    paint.shader = ui.Gradient.linear(
+      Offset(sx, 0),
+      Offset(sx + size.width * 0.8, size.height),
+      [Colors.transparent, sheen, Colors.transparent],
+      const [0.0, 0.5, 1.0],
+    );
+    canvas.drawRect(Offset.zero & size, paint);
   }
 
   @override
   bool shouldRepaint(covariant _ColorBlobsPainter oldDelegate) {
     return oldDelegate.phase != phase ||
+        oldDelegate.pulse != pulse ||
         oldDelegate.colors != colors ||
         oldDelegate.isDark != isDark;
   }

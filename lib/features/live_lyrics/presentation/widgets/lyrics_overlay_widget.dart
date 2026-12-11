@@ -81,6 +81,22 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
   static const int _republishStepMs = 33;
   int _lastPaintedMs = -999999;
 
+  // Fitted font size for the lyric block (see _fitLyricBlock). Depends only on
+  // the text and the window box, so it is memoised instead of re-measured on
+  // every lyric frame.
+  static const double _minActiveSize = 11.0;
+  static const double _wordRunSpacing = 4.0;
+  static const double _blockLineGap = 6.0;
+
+  /// Runs a dim neighbour line may take before the fit starts trading them for
+  /// active-line size.
+  static const int _maxSecondaryRuns = 3;
+  int _fitSignature = -1;
+  double _fitSize = 0;
+  int _fitCap = _maxSecondaryRuns;
+  LyricLine? _labelLine;
+  List<String> _labels = const [];
+
   // Auto-close liveness check when current song ends
   DateTime? _lastMainReplyAt;
   DateTime? _endPingSentAt;
@@ -696,16 +712,20 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                                 horizontal: 16,
                                 vertical: 4,
                               ),
-                              child: Center(
-                                child: _buildLyricsContent(
-                                  context,
-                                  scheme,
-                                  textTheme,
-                                  fgBase,
-                                  isTransparent,
-                                  scaledFontSize,
-                                  progress,
-                                  showThreeLines,
+                              child: LayoutBuilder(
+                                builder: (context, box) => Center(
+                                  child: _buildLyricsContent(
+                                    context,
+                                    scheme,
+                                    textTheme,
+                                    fgBase,
+                                    isTransparent,
+                                    scaledFontSize,
+                                    progress,
+                                    showThreeLines,
+                                    box.maxWidth,
+                                    box.maxHeight,
+                                  ),
                                 ),
                               ),
                             ),
@@ -799,6 +819,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     bool isTransparent,
     double fontSize,
     double opacity,
+    int runs,
   ) {
     final trimmed = text.trim();
     if (trimmed.isEmpty) {
@@ -810,11 +831,11 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
       trimmed,
       textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
       textAlign: TextAlign.center,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
+      softWrap: true,
+      maxLines: runs < 1 ? 1 : runs,
       style: textTheme.bodyMedium?.copyWith(
         fontFamily: isRtl ? 'Vazirmatn' : null,
-        fontSize: (fontSize * 0.68).clamp(11.0, 17.0),
+        fontSize: _secondarySize(fontSize),
         fontWeight: FontWeight.w600,
         color: fgBase.withValues(alpha: opacity),
         height: 1.25,
@@ -840,6 +861,266 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     return lineWidget;
   }
 
+  /// Neighbour-line size for an active-line size. The floor is deliberately low:
+  /// shrinking the dim context lines is part of how a long line is made to fit.
+  static double _secondarySize(double activeSize) =>
+      (activeSize * 0.68).clamp(9.0, 17.0);
+
+  /// The lyric block sized to fit: [size] is the largest active-line font size
+  /// (<= startSize) at which previous + active + next fit in the window, [cap]
+  /// how many runs each neighbour may take.
+  ///
+  /// Nothing is ellipsized or cut horizontally: long text wraps freely and the
+  /// block shrinks instead. When even the smallest readable active line won't
+  /// fit, the neighbours surrender runs before the active line surrenders size.
+  ///
+  /// Memoised by text, box and theme, so the measuring runs on a line change or a
+  /// window resize — never on a ~30 fps lyric frame.
+  ({double size, int cap}) _fitLyricBlock({
+    required TextTheme textTheme,
+    required String activeText,
+    required LyricLine? activeWordLine,
+    required String? prevText,
+    required String? nextText,
+    required double maxWidth,
+    required double maxHeight,
+    required double startSize,
+    required bool isRtl,
+    required bool showThreeLines,
+  }) {
+    if (maxWidth <= 24 || maxHeight <= 24) {
+      return (size: startSize, cap: _maxSecondaryRuns);
+    }
+
+    final signature = Object.hash(
+      activeText,
+      identityHashCode(activeWordLine),
+      prevText,
+      nextText,
+      maxWidth.round(),
+      maxHeight.round(),
+      startSize.round(),
+      isRtl,
+      showThreeLines,
+      textTheme.titleLarge,
+      textTheme.bodyMedium,
+    );
+    if (signature == _fitSignature && _fitSize > 0) {
+      return (size: _fitSize, cap: _fitCap);
+    }
+
+    // Only built here, once per fit, not once per lyric frame.
+    final labels = activeWordLine == null
+        ? const <String>[]
+        : _wordLabels(activeWordLine);
+
+    double blockAt(double size, int cap) => _blockHeightAt(
+      textTheme: textTheme,
+      size: size,
+      activeText: activeText,
+      activeWordLabels: labels,
+      prevText: prevText,
+      nextText: nextText,
+      maxWidth: maxWidth,
+      isRtl: isRtl,
+      showThreeLines: showThreeLines,
+      secondaryCap: cap,
+    );
+
+    double search(int cap) {
+      double lo = _minActiveSize;
+      double hi = startSize;
+      // The block height is a step function of the size, so half a point is far
+      // finer than the eye can follow — and it keeps the whole search to a
+      // handful of text layouts on the overlay isolate.
+      for (var i = 0; i < 9 && hi - lo > 0.5; i++) {
+        final mid = (lo + hi) / 2;
+        if (blockAt(mid, cap) <= maxHeight) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo;
+    }
+
+    double best = _minActiveSize;
+    int cap = _maxSecondaryRuns;
+    var fitted = false;
+    if (!showThreeLines) {
+      // No neighbours to trade: it's the active line's height against the box.
+      cap = 0;
+      if (blockAt(startSize, 0) <= maxHeight) {
+        best = startSize;
+        fitted = true;
+      } else if (blockAt(_minActiveSize, 0) <= maxHeight) {
+        best = search(0);
+        fitted = true;
+      }
+    } else {
+      for (var tries = 0; tries < _maxSecondaryRuns && !fitted; tries++) {
+        final tryCap = _maxSecondaryRuns - tries;
+        if (blockAt(startSize, tryCap) <= maxHeight) {
+          best = startSize;
+          cap = tryCap;
+          fitted = true;
+        } else if (blockAt(_minActiveSize, tryCap) <= maxHeight) {
+          best = search(tryCap);
+          cap = tryCap;
+          fitted = true;
+        }
+      }
+    }
+    if (!fitted) {
+      // Desperate: the box is smaller than one legible line. Keep the floor size
+      // and the single-run neighbours; the SingleChildScrollView absorbs the rest.
+      best = _minActiveSize;
+      cap = showThreeLines ? 1 : 0;
+    }
+
+    _fitSignature = signature;
+    _fitSize = best;
+    _fitCap = cap;
+    return (size: best, cap: cap);
+  }
+
+  double _blockHeightAt({
+    required TextTheme textTheme,
+    required double size,
+    required String activeText,
+    required List<String> activeWordLabels,
+    required String? prevText,
+    required String? nextText,
+    required double maxWidth,
+    required bool isRtl,
+    required bool showThreeLines,
+    required int secondaryCap,
+  }) {
+    final activeStyle = textTheme.titleLarge?.copyWith(
+      fontFamily: isRtl ? 'Vazirmatn' : null,
+      fontSize: size,
+      fontWeight: FontWeight.w800,
+      height: 1.25,
+    );
+    var height = activeWordLabels.isEmpty
+        ? _measureWrapped(activeText, activeStyle!, maxWidth, 0)
+        : // The word-by-word line is a Wrap, and a Wrap keeps trailing spaces
+          // inside the run where a paragraph hangs them over the edge — so
+          // simulate the Wrap instead of measuring the text as one paragraph.
+          _wordWrapHeight(activeWordLabels, activeStyle!, maxWidth);
+    if (!showThreeLines) return height;
+
+    height += _blockLineGap * 2;
+    final subStyle = textTheme.bodyMedium?.copyWith(
+      fontFamily: isRtl ? 'Vazirmatn' : null,
+      fontSize: _secondarySize(size),
+      fontWeight: FontWeight.w600,
+      height: 1.25,
+    );
+    height += _secondaryHeight(
+      prevText ?? '',
+      subStyle!,
+      maxWidth,
+      size,
+      secondaryCap,
+    );
+    height += _secondaryHeight(
+      nextText ?? '',
+      subStyle,
+      maxWidth,
+      size,
+      secondaryCap,
+    );
+    return height;
+  }
+
+  double _secondaryHeight(
+    String text,
+    TextStyle style,
+    double maxWidth,
+    double emptyHeight,
+    int maxLines,
+  ) {
+    final trimmed = text.trim();
+    // Mirrors _buildSecondaryLine: an empty neighbour reserves one active line.
+    if (trimmed.isEmpty) return emptyHeight;
+    return _measureWrapped(trimmed, style, maxWidth, 0, maxLines: maxLines);
+  }
+
+  /// The word labels exactly as [_OverlayWordByWordLine] renders them (trailing
+  /// space on every word), cached per line so a lyric frame never re-allocates.
+  List<String> _wordLabels(LyricLine line) {
+    if (identical(line, _labelLine) && _labels.isNotEmpty) return _labels;
+    _labelLine = line;
+    return _labels = [
+      for (final w in line.words) w.text.endsWith(' ') ? w.text : '${w.text} ',
+    ];
+  }
+
+  /// Height of the word-by-word Wrap, simulating RenderWrap's greedy packing:
+  /// trailing spaces count against the run (a Wrap hangs none of them over the
+  /// edge, unlike a paragraph), and a word wider than the box wraps inside its
+  /// own child. So a long line grows runs here and the block shrinks to match,
+  /// instead of the tail being cut off.
+  double _wordWrapHeight(
+    List<String> labels,
+    TextStyle style,
+    double maxWidth,
+  ) {
+    if (labels.isEmpty) return 0;
+    // Half a pixel shy of the box: the engine rounds each child's width up to the
+    // device pixel grid, so an exact-fit run can still be one child too wide.
+    final fitWidth = maxWidth - 0.5;
+    final painter = TextPainter(textDirection: TextDirection.ltr);
+    // Run height measured, not fontSize * height: what the engine reports for a
+    // single-line Text is what each Wrap run actually occupies.
+    painter.text = TextSpan(text: labels.first, style: style);
+    painter.layout();
+    final lineHeight = painter.height;
+    var runs = 1;
+    var x = 0.0;
+    for (final label in labels) {
+      painter.text = TextSpan(text: label, style: style);
+      painter.layout();
+      var width = painter.width;
+      var inner = 1;
+      if (width > fitWidth) {
+        inner = (width / fitWidth).ceil();
+        width = fitWidth;
+      }
+      if (x > 0 && x + width > fitWidth) {
+        runs++;
+        x = width;
+      } else {
+        x += width;
+      }
+      runs += inner - 1;
+    }
+    painter.dispose();
+    return runs * lineHeight + (runs - 1) * _wordRunSpacing;
+  }
+
+  double _measureWrapped(
+    String text,
+    TextStyle style,
+    double maxWidth,
+    double extraPerBreak, {
+    int? maxLines,
+  }) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: RtlHelper.isRtl(text)
+          ? TextDirection.rtl
+          : TextDirection.ltr,
+      textAlign: TextAlign.center,
+      maxLines: maxLines,
+    )..layout(maxWidth: maxWidth);
+    final runs = painter.computeLineMetrics().length;
+    final height = painter.height + extraPerBreak * (runs > 1 ? runs - 1 : 0);
+    painter.dispose();
+    return height;
+  }
+
   Widget _buildLyricsContent(
     BuildContext context,
     ColorScheme scheme,
@@ -849,6 +1130,8 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     double fontSize,
     double progress,
     bool showThreeLines,
+    double maxWidth,
+    double maxHeight,
   ) {
     if (_title == null) {
       return Text(
@@ -902,13 +1185,37 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
 
     final isRtl = RtlHelper.isRtl(currentLine.text);
 
+    // A long line must never be cut off or turned into "…": the whole block
+    // (previous + active + next) is measured against the window and the font
+    // scaled down until it fits, so text wraps freely instead of clipping.
+    final fitted = _fitLyricBlock(
+      textTheme: textTheme,
+      activeText: (isBeforeStart || currentLine.text.isEmpty)
+          ? '•••'
+          : currentLine.text,
+      activeWordLine: (!isBeforeStart && currentLine.hasWords)
+          ? currentLine
+          : null,
+      prevText: showThreeLines ? (prevLine?.text ?? '') : null,
+      nextText: showThreeLines
+          ? (isBeforeStart ? currentLine.text : (nextLine?.text ?? ''))
+          : null,
+      maxWidth: maxWidth,
+      maxHeight: maxHeight,
+      startSize: fontSize,
+      isRtl: isRtl,
+      showThreeLines: showThreeLines,
+    );
+    final activeSize = fitted.size;
+    final subRuns = fitted.cap;
+
     Widget activeWidget;
     if (isBeforeStart) {
       activeWidget = Text(
         '•••',
         textAlign: TextAlign.center,
         style: textTheme.titleLarge?.copyWith(
-          fontSize: fontSize,
+          fontSize: activeSize,
           fontWeight: FontWeight.w800,
           color: scheme.primary.withValues(alpha: 0.8),
         ),
@@ -917,23 +1224,23 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
       activeWidget = _OverlayWordByWordLine(
         line: currentLine,
         livePosition: _livePosition,
-        fontSize: fontSize,
+        fontSize: activeSize,
         isRtl: isRtl,
         inactiveColor: fgBase.withValues(alpha: 0.4),
         isTransparent: isTransparent,
       );
     } else {
       activeWidget = Wrap(
+        alignment: WrapAlignment.center,
         children: [
           Text(
             currentLine.text.isEmpty ? '•••' : currentLine.text,
             textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
             textAlign: TextAlign.center,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
+            softWrap: true,
             style: textTheme.titleLarge?.copyWith(
               fontFamily: isRtl ? 'Vazirmatn' : null,
-              fontSize: fontSize,
+              fontSize: activeSize,
               fontWeight: FontWeight.w800,
               color: scheme.primary,
               height: 1.25,
@@ -1007,8 +1314,9 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                   textTheme,
                   fgBase,
                   isTransparent,
-                  fontSize,
+                  activeSize,
                   0.36,
+                  subRuns,
                 ),
                 const SizedBox(height: 6),
               ],
@@ -1020,8 +1328,9 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                   textTheme,
                   fgBase,
                   isTransparent,
-                  fontSize,
+                  activeSize,
                   0.52,
+                  subRuns,
                 ),
               ],
             ],
