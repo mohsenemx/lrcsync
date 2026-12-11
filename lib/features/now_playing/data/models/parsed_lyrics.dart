@@ -245,11 +245,16 @@ class ParsedLyrics {
         );
       }
     }
-
     // Plain unsynced lyrics fallback
     if (!foundAnyLineSync) {
+      // Matches LRC/ID3-style metadata tags: [ti:...], [ar:...], [al:...],
+      // [by:...], [offset:...], [re:...], [ve:...], [length:...], etc.
+      // The key must start with a letter, so timestamp tags like [00:12.34]
+      // (numeric key) are deliberately not matched.
+      final metadataTag = RegExp(r'\[[a-zA-Z]+:[^\]]*\]');
+
       final plainLines = rawLines
-          .map((l) => l.trim())
+          .map((l) => l.replaceAll(metadataTag, '').trim())
           .where((l) => l.isNotEmpty)
           .map(
             (l) => LyricLine(

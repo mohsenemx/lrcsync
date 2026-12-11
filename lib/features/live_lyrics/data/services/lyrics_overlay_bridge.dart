@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
+import 'package:bring_app_to_foreground/bring_app_to_foreground.dart';
 
 import '../../../../core/settings/app_settings_controller.dart';
 import '../../../now_playing/presentation/controllers/now_playing_controller.dart';
@@ -152,6 +153,10 @@ class LyricsOverlayBridge extends ChangeNotifier {
           break;
         case 'close':
           await closeOverlay();
+          break;
+        case 'openApp':
+          await closeOverlay();
+          await BringAppToForeground.bringToFront();
           break;
       }
     } catch (_) {}

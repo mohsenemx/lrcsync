@@ -553,7 +553,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                                     ? scheme.primary
                                     : fgBase.withValues(alpha: 0.65),
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
                                   _isResizeMode
@@ -564,7 +564,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: textTheme.labelSmall?.copyWith(
-                                    color: fgBase.withValues(alpha: 0.78),
+                                    color: fgBase.withValues(alpha: 0.80),
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
@@ -604,6 +604,23 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                                   ),
                                   onPressed: _handlePlayPauseTap,
                                 ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                icon: Icon(
+                                  Icons.open_in_new,
+                                  size: 18,
+                                  color: fgBase.withValues(alpha: 0.78),
+                                ),
+                                onPressed: () {
+                                  _sendCommandToMain('openApp');
+                                  FlutterOverlayWindow.closeOverlay();
+                                },
+                              ),
                               IconButton(
                                 visualDensity: VisualDensity.compact,
                                 padding: EdgeInsets.zero,
@@ -842,7 +859,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     Widget activeWidget;
     if (isBeforeStart) {
       activeWidget = Text(
-        '♪ •••',
+        '•••',
         textAlign: TextAlign.center,
         style: textTheme.titleLarge?.copyWith(
           fontSize: fontSize,
@@ -860,28 +877,32 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
         isTransparent: isTransparent,
       );
     } else {
-      activeWidget = Text(
-        currentLine.text.isEmpty ? '♪ •••' : currentLine.text,
-        textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-        textAlign: TextAlign.center,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: textTheme.titleLarge?.copyWith(
-          fontFamily: isRtl ? 'Vazirmatn' : null,
-          fontSize: fontSize,
-          fontWeight: FontWeight.w800,
-          color: scheme.primary,
-          height: 1.25,
-          shadows: [
-            Shadow(
-              color: isTransparent
-                  ? Colors.black87
-                  : scheme.primary.withValues(alpha: 0.35),
-              blurRadius: isTransparent ? 10 : 12,
-              offset: isTransparent ? const Offset(0, 1.5) : Offset.zero,
+      activeWidget = Wrap(
+        children: [
+          Text(
+            currentLine.text.isEmpty ? '•••' : currentLine.text,
+            textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: textTheme.titleLarge?.copyWith(
+              fontFamily: isRtl ? 'Vazirmatn' : null,
+              fontSize: fontSize,
+              fontWeight: FontWeight.w800,
+              color: scheme.primary,
+              height: 1.25,
+              shadows: [
+                Shadow(
+                  color: isTransparent
+                      ? Colors.black87
+                      : scheme.primary.withValues(alpha: 0.35),
+                  blurRadius: isTransparent ? 10 : 12,
+                  offset: isTransparent ? const Offset(0, 1.5) : Offset.zero,
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
 

@@ -30,11 +30,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
         : (result.error ?? 'Failed to save .lrc file.');
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text(message),
-        duration: Duration(milliseconds: 300),
-      ),
+      SnackBar(behavior: SnackBarBehavior.floating, content: Text(message)),
     );
   }
 

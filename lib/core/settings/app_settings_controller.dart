@@ -7,7 +7,10 @@ enum AppFont {
   system(label: 'System Default', fontFamily: null),
   ubuntu(label: 'Ubuntu', fontFamily: 'Ubuntu'),
   vazirmatn(label: 'Vazirmatn', fontFamily: 'Vazirmatn'),
-  jetBrainsMono(label: 'JetBrains Mono', fontFamily: 'JetBrainsMono');
+  jetBrainsMono(label: 'JetBrains Mono', fontFamily: 'JetBrainsMono'),
+  poppins(label: 'Poppins', fontFamily: 'Poppins'),
+  roboto(label: 'Roboto', fontFamily: 'Roboto'),
+  inter(label: 'Inter', fontFamily: 'Inter');
 
   final String label;
   final String? fontFamily;
@@ -81,6 +84,8 @@ class AppSettingsController extends ChangeNotifier {
   double _lyricsFontSize = 24.0;
   bool _blurInactiveLyrics = true;
 
+  bool _centerLyrics = false;
+
   // Floating Overlay Customization
   OverlayShape _overlayShape = OverlayShape.rounded;
   OverlayBackgroundStyle _overlayBackgroundStyle =
@@ -129,6 +134,8 @@ class AppSettingsController extends ChangeNotifier {
   double get overlayWidthDp => _overlayWidthDp;
   double get overlayHeightDp => _overlayHeightDp;
   int get overlaySizeRevision => _overlaySizeRevision;
+
+  bool get centerLyrics => _centerLyrics;
 
   String? get skippedUpdateVersion => _skippedUpdateVersion;
 
@@ -283,7 +290,7 @@ class AppSettingsController extends ChangeNotifier {
       _preferStandardLrcOverElrc =
           (map['preferStandardLrcOverElrc'] as bool?) ??
           _preferStandardLrcOverElrc;
-
+      _centerLyrics = (map['centerLyrics'] as bool?) ?? _centerLyrics;
       notifyListeners();
     } catch (_) {}
   }
@@ -312,6 +319,7 @@ class AppSettingsController extends ChangeNotifier {
         'useFallbackProvider': _useFallbackProvider,
         'preferLocalLrcFirst': _preferLocalLrcFirst,
         'preferStandardLrcOverElrc': _preferStandardLrcOverElrc,
+        'centerLyrics': _centerLyrics,
       };
       await _methodChannel.invokeMethod('saveSettings', {
         'json': jsonEncode(data),
@@ -489,6 +497,12 @@ class AppSettingsController extends ChangeNotifier {
 
   void setPreferLocalLrcFirst(bool value) {
     _preferLocalLrcFirst = value;
+    notifyListeners();
+    _saveSettings();
+  }
+
+  void setCenterLyrics(bool value) {
+    _centerLyrics = value;
     notifyListeners();
     _saveSettings();
   }

@@ -33,6 +33,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.1.2"
+  bring_app_to_foreground:
+    dependency: "direct main"
+    description:
+      name: bring_app_to_foreground
+      sha256: ca54430693e2095142ac3c5bb7180f4052430fe57a16d97917960946a41aa6c9
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.1.4"
   characters:
     dependency: transitive
     description:

@@ -294,6 +294,17 @@ class _CustomizationSubpage extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      //const SizedBox(height: 12),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Center Lyrics'),
+                        subtitle: const Text(
+                          'Center the lyrics in Live Lyrics',
+                        ),
+                        value: settings.centerLyrics,
+                        onChanged: settings.setCenterLyrics,
+                      ),
+                      const SizedBox(height: 12),
                       Text('App Font', style: textTheme.titleSmall),
 
                       const SizedBox(height: 10),

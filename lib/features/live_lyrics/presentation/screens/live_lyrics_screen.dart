@@ -344,7 +344,11 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
             child: Text(
               lineText,
               textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-              textAlign: isRtl ? TextAlign.right : TextAlign.left,
+              textAlign: widget.settings.centerLyrics
+                  ? TextAlign.center
+                  : isRtl
+                  ? TextAlign.right
+                  : TextAlign.left,
               style: textTheme.titleLarge?.copyWith(
                 fontFamily: isRtl ? 'Vazirmatn' : null,
                 color: scheme.onSurface.withValues(alpha: 0.88),
@@ -360,7 +364,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
 
     // Synced Mode (Word-by-Word & Line-by-Line)
     final blurEnabled = widget.settings.blurInactiveLyrics;
-
+    final isCentered = widget.settings.centerLyrics;
     return SingleChildScrollView(
       controller: _scrollController,
       physics: const BouncingScrollPhysics(),
@@ -379,6 +383,14 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
           final distance = (_activeLineIndex - index).abs();
           final isRtl = RtlHelper.isRtl(line.text);
 
+          // Centering overrides the RTL/LTR side-anchoring in all three spots.
+          final Alignment lineAlignment = isCentered
+              ? Alignment.center
+              : (isRtl ? Alignment.centerRight : Alignment.centerLeft);
+          final TextAlign lineTextAlign = isCentered
+              ? TextAlign.center
+              : (isRtl ? TextAlign.right : TextAlign.left);
+
           // Depth-of-field blur for unfocused lines when enabled
           final double blurSigma = (!blurEnabled || isActive)
               ? 0.0
@@ -391,11 +403,13 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
                   isRtl: isRtl,
                   fontSize: widget.settings.lyricsFontSize,
                   onWordTap: (wordStart) => _seekToPosition(wordStart, index),
+                  isCenter: isCentered,
                 )
               : Text(
                   line.text.isEmpty ? '•••' : line.text,
                   textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-                  textAlign: isRtl ? TextAlign.right : TextAlign.left,
+                  textAlign: lineTextAlign,
+
                   style: textTheme.headlineSmall?.copyWith(
                     fontFamily: isRtl ? 'Vazirmatn' : null,
                     fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
@@ -429,11 +443,11 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
             onTap: () => _seekToPosition(line.startTime, index),
             child: Container(
               width: double.infinity,
-              alignment: isRtl ? Alignment.centerRight : Alignment.centerLeft,
+              alignment: lineAlignment,
               padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
               child: AnimatedScale(
                 scale: isActive ? 1.03 : 0.94,
-                alignment: isRtl ? Alignment.centerRight : Alignment.centerLeft,
+                alignment: lineAlignment,
                 duration: const Duration(milliseconds: 350),
                 curve: Curves.easeOutBack,
                 child: AnimatedOpacity(
@@ -733,7 +747,6 @@ class _FloatingTrackIsland extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Top Row: Cover Art + Title/Artist + Overlay + Share + Play/Pause
               Row(
                 children: [
                   AlbumArtView(
@@ -881,6 +894,7 @@ class _WordByWordActiveLine extends StatelessWidget {
   final Duration livePosition;
   final double fontSize;
   final bool isRtl;
+  final bool isCenter;
   final ValueChanged<Duration>? onWordTap;
 
   const _WordByWordActiveLine({
@@ -888,6 +902,7 @@ class _WordByWordActiveLine extends StatelessWidget {
     required this.livePosition,
     required this.fontSize,
     this.isRtl = false,
+    this.isCenter = false,
     this.onWordTap,
   });
 
@@ -901,40 +916,73 @@ class _WordByWordActiveLine extends StatelessWidget {
       fontSize: fontSize,
     );
 
-    return Directionality(
-      textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-      child: Wrap(
-        alignment: WrapAlignment.start,
-        spacing: 0,
-        runSpacing: 6,
-        children: line.words.map((word) {
-          final totalMs = (word.endTime - word.startTime).inMilliseconds.clamp(
-            1,
-            60000,
-          );
-          final elapsedMs = (livePosition - word.startTime).inMilliseconds;
-          final progress = (elapsedMs / totalMs).clamp(0.0, 1.0);
-          final isCurrentlySinging = progress > 0.0 && progress < 1.0;
-          final verticalOffset = isCurrentlySinging ? -3.0 : 0.0;
+    final content = Wrap(
+      // Still useful for multi-run lines: centers shorter runs
+      // relative to the widest run.
+      alignment: WrapAlignment.start,
+      spacing: 0,
+      runSpacing: 6,
+      children: line.words.map((word) {
+        final totalMs = (word.endTime - word.startTime).inMilliseconds.clamp(
+          1,
+          60000,
+        );
+        final elapsedMs = (livePosition - word.startTime).inMilliseconds;
+        final progress = (elapsedMs / totalMs).clamp(0.0, 1.0);
+        final isCurrentlySinging = progress > 0.0 && progress < 1.0;
+        final verticalOffset = isCurrentlySinging ? -3.0 : 0.0;
 
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onWordTap != null ? () => onWordTap!(word.startTime) : null,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 120),
-              transform: Matrix4.translationValues(0, verticalOffset, 0),
-              child: progress <= 0.0
-                  ? Text(
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onWordTap != null ? () => onWordTap!(word.startTime) : null,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            transform: Matrix4.translationValues(0, verticalOffset, 0),
+            child: progress <= 0.0
+                ? Text(
+                    word.text.endsWith(' ') ? word.text : '${word.text} ',
+                    style: baseStyle?.copyWith(
+                      color: scheme.onSurface.withValues(alpha: 0.35),
+                    ),
+                  )
+                : progress >= 1.0
+                ? Text(
+                    word.text.endsWith(' ') ? word.text : '${word.text} ',
+                    style: baseStyle?.copyWith(
+                      color: scheme.primary,
+                      shadows: [
+                        Shadow(
+                          color: scheme.primary.withValues(alpha: 0.45),
+                          blurRadius: 16,
+                        ),
+                      ],
+                    ),
+                    textAlign: isCenter ? TextAlign.center : null,
+                  )
+                : ShaderMask(
+                    blendMode: BlendMode.srcIn,
+                    shaderCallback: (bounds) {
+                      return LinearGradient(
+                        begin: isRtl
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        end: isRtl
+                            ? Alignment.centerLeft
+                            : Alignment.centerRight,
+                        stops: [
+                          (progress - 0.03).clamp(0.0, 1.0),
+                          (progress + 0.03).clamp(0.0, 1.0),
+                        ],
+                        colors: [
+                          scheme.primary,
+                          scheme.onSurface.withValues(alpha: 0.35),
+                        ],
+                      ).createShader(bounds);
+                    },
+                    child: Text(
                       word.text.endsWith(' ') ? word.text : '${word.text} ',
                       style: baseStyle?.copyWith(
-                        color: scheme.onSurface.withValues(alpha: 0.35),
-                      ),
-                    )
-                  : progress >= 1.0
-                  ? Text(
-                      word.text.endsWith(' ') ? word.text : '${word.text} ',
-                      style: baseStyle?.copyWith(
-                        color: scheme.primary,
+                        color: Colors.white,
                         shadows: [
                           Shadow(
                             color: scheme.primary.withValues(alpha: 0.45),
@@ -942,44 +990,19 @@ class _WordByWordActiveLine extends StatelessWidget {
                           ),
                         ],
                       ),
-                    )
-                  : ShaderMask(
-                      blendMode: BlendMode.srcIn,
-                      shaderCallback: (bounds) {
-                        return LinearGradient(
-                          begin: isRtl
-                              ? Alignment.centerRight
-                              : Alignment.centerLeft,
-                          end: isRtl
-                              ? Alignment.centerLeft
-                              : Alignment.centerRight,
-                          stops: [
-                            (progress - 0.03).clamp(0.0, 1.0),
-                            (progress + 0.03).clamp(0.0, 1.0),
-                          ],
-                          colors: [
-                            scheme.primary,
-                            scheme.onSurface.withValues(alpha: 0.35),
-                          ],
-                        ).createShader(bounds);
-                      },
-                      child: Text(
-                        word.text.endsWith(' ') ? word.text : '${word.text} ',
-                        style: baseStyle?.copyWith(
-                          color: Colors.white,
-                          shadows: [
-                            Shadow(
-                              color: scheme.primary.withValues(alpha: 0.45),
-                              blurRadius: 16,
-                            ),
-                          ],
-                        ),
-                      ),
                     ),
-            ),
-          );
-        }).toList(),
-      ),
+                  ),
+          ),
+        );
+      }).toList(),
+    );
+
+    return Directionality(
+      textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+      // Center expands to the parent's width when it's bounded, giving the
+      // Wrap a full-width area to center within. When uncentered, the Wrap
+      // is returned unchanged.
+      child: /*isCenter ? Center(child: content) :*/ content,
     );
   }
 }
