@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:dynamic_color/dynamic_color.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
@@ -35,6 +37,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
   AppFont _appFont = AppFont.system;
   double _lyricsFontSize = 24.0;
   bool _blurInactiveLyrics = true;
+  double _lyricsOffsetSeconds = 0.0;
 
   // Synced Overlay Customization
   OverlayShape _overlayShape = OverlayShape.rounded;
@@ -72,13 +75,17 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
   int _lightThemeSignature = -1;
   int _darkThemeSignature = -1;
 
-  Duration _livePosition = Duration.zero;
+  // The overlay is a second isolate with its own raster surface. Position is
+  // published to the active word line through a notifier at ~60 fps, so the
+  // rest of the overlay chrome is only rebuilt when the track or line changes.
+  final ValueNotifier<Duration> _livePosition = ValueNotifier(Duration.zero);
+  final ValueNotifier<Duration> _playbackPosition = ValueNotifier(
+    Duration.zero,
+  );
   int _activeLineIndex = -1;
   int _slideDirection = 1;
 
-  // The overlay is a second isolate with its own raster surface: publishing at
-  // ~30 fps looks identical to 60 and halves both rebuild and repaint cost.
-  static const int _republishStepMs = 33;
+  static const int _republishStepMs = 16;
   int _lastPaintedMs = -999999;
 
   // Fitted font size for the lyric block (see _fitLyricBlock). Depends only on
@@ -143,6 +150,8 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
   @override
   void dispose() {
     _ticker.dispose();
+    _livePosition.dispose();
+    _playbackPosition.dispose();
     _sub?.cancel();
     _statePortSub?.cancel();
     _stateReceivePort?.close();
@@ -266,6 +275,11 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
           _blurInactiveLyrics =
               (settingsMap['blurInactiveLyrics'] as bool?) ??
               _blurInactiveLyrics;
+          final lyricsOffset = (settingsMap['lyricsOffsetSeconds'] as num?)
+              ?.toDouble();
+          if (lyricsOffset != null) {
+            _lyricsOffsetSeconds = lyricsOffset.clamp(-10.0, 10.0);
+          }
 
           final shapeName = settingsMap['overlayShape'] as String?;
           if (shapeName != null) {
@@ -339,8 +353,10 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
           _slideDirection = 1;
         }
 
-        final updatedPos = _estimateLivePosition();
-        _livePosition = updatedPos;
+        final rawPos = _estimateLivePosition();
+        final updatedPos = _lyricPositionFrom(rawPos);
+        _playbackPosition.value = rawPos;
+        _livePosition.value = updatedPos;
         _lastPaintedMs = updatedPos.inMilliseconds;
         final parsed = _parsedLyrics;
         if (parsed != null && parsed.syncType != LyricsSyncType.plain) {
@@ -375,6 +391,10 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     return Duration(milliseconds: extrapolated.clamp(0, maxMs));
   }
 
+  Duration _lyricPositionFrom(Duration playbackPosition) =>
+      playbackPosition -
+      Duration(milliseconds: (_lyricsOffsetSeconds * 1000).round());
+
   void _onTick(Duration _) {
     if (!mounted || _title == null) return;
 
@@ -405,7 +425,8 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
       }
     }
 
-    final newPos = _estimateLivePosition();
+    final rawPos = _estimateLivePosition();
+    final newPos = _lyricPositionFrom(rawPos);
     int newActiveIndex = -1;
     final parsed = _parsedLyrics;
 
@@ -421,19 +442,23 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
 
     // Nothing visible moves unless the line changed or the fill advanced by a
     // frame's worth of travel, so skip the rebuild otherwise. Paused overlays
-    // stop repainting entirely.
+    // stop repainting entirely. Position-only ticks feed the live notifier;
+    // full rebuilds happen only when the active line changes.
     final indexChanged = newActiveIndex != _activeLineIndex;
     final travelled = (newPos.inMilliseconds - _lastPaintedMs).abs();
     if (!indexChanged && travelled < _republishStepMs) return;
     _lastPaintedMs = newPos.inMilliseconds;
+    _livePosition.value = newPos;
+    _playbackPosition.value = rawPos;
 
-    setState(() {
-      if (indexChanged && _activeLineIndex != -1) {
-        _slideDirection = newActiveIndex > _activeLineIndex ? 1 : -1;
-      }
-      _livePosition = newPos;
-      _activeLineIndex = newActiveIndex;
-    });
+    if (indexChanged) {
+      setState(() {
+        if (_activeLineIndex != -1) {
+          _slideDirection = newActiveIndex > _activeLineIndex ? 1 : -1;
+        }
+        _activeLineIndex = newActiveIndex;
+      });
+    }
   }
 
   void _handlePlayPauseTap() {
@@ -552,10 +577,6 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     final cardBg = _resolveCardBackground(scheme, isDark);
     final fgBase = _resolveSecondaryTextColor(scheme, isDark);
     final radius = _overlayShape.borderRadius;
-
-    final double progress = _durationMs > 0
-        ? (_livePosition.inMilliseconds / _durationMs).clamp(0.0, 1.0)
-        : 0.0;
 
     final double scaledFontSize = (_lyricsFontSize * 0.78).clamp(13.0, 26.0);
 
@@ -713,20 +734,44 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
                                 vertical: 4,
                               ),
                               child: LayoutBuilder(
-                                builder: (context, box) => Center(
-                                  child: _buildLyricsContent(
-                                    context,
-                                    scheme,
-                                    textTheme,
-                                    fgBase,
-                                    isTransparent,
-                                    scaledFontSize,
-                                    progress,
-                                    showThreeLines,
-                                    box.maxWidth,
-                                    box.maxHeight,
-                                  ),
-                                ),
+                                builder: (context, box) {
+                                  Widget contentFor(double progress) {
+                                    return Center(
+                                      child: _buildLyricsContent(
+                                        context,
+                                        scheme,
+                                        textTheme,
+                                        fgBase,
+                                        isTransparent,
+                                        scaledFontSize,
+                                        progress,
+                                        showThreeLines,
+                                        box.maxWidth,
+                                        box.maxHeight,
+                                      ),
+                                    );
+                                  }
+
+                                  // Plain lyrics advance by progress; synced
+                                  // word-by-word lines listen to the notifier
+                                  // themselves so the chrome never rebuilds
+                                  // on a lyric frame.
+                                  final isPlain =
+                                      _parsedLyrics?.syncType ==
+                                      LyricsSyncType.plain;
+                                  if (!isPlain) return contentFor(0.0);
+                                  return ValueListenableBuilder<Duration>(
+                                    valueListenable: _livePosition,
+                                    builder: (context, livePos, _) {
+                                      final progress = _durationMs > 0
+                                          ? (livePos.inMilliseconds /
+                                                    _durationMs)
+                                                .clamp(0.0, 1.0)
+                                          : 0.0;
+                                      return contentFor(progress);
+                                    },
+                                  );
+                                },
                               ),
                             ),
                           ),
@@ -762,10 +807,19 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
 
                         // Bottom Live Progress Bar
                         if (!isTransparent || _isResizeMode)
-                          LinearProgressIndicator(
-                            minHeight: 3,
-                            value: progress,
-                            backgroundColor: fgBase.withValues(alpha: 0.12),
+                          ValueListenableBuilder<Duration>(
+                            valueListenable: _playbackPosition,
+                            builder: (context, playbackPos, _) {
+                              final progress = _durationMs > 0
+                                  ? (playbackPos.inMilliseconds / _durationMs)
+                                        .clamp(0.0, 1.0)
+                                  : 0.0;
+                              return LinearProgressIndicator(
+                                minHeight: 3,
+                                value: progress,
+                                backgroundColor: fgBase.withValues(alpha: 0.12),
+                              );
+                            },
                           ),
                       ],
                     ),
@@ -1223,7 +1277,7 @@ class _LyricsOverlayAppState extends State<LyricsOverlayApp>
     } else if (currentLine.hasWords) {
       activeWidget = _OverlayWordByWordLine(
         line: currentLine,
-        livePosition: _livePosition,
+        live: _livePosition,
         fontSize: activeSize,
         isRtl: isRtl,
         inactiveColor: fgBase.withValues(alpha: 0.4),
@@ -1380,7 +1434,7 @@ class _MiniResizeChip extends StatelessWidget {
 
 class _OverlayWordByWordLine extends StatelessWidget {
   final LyricLine line;
-  final Duration livePosition;
+  final ValueListenable<Duration> live;
   final double fontSize;
   final bool isRtl;
   final Color inactiveColor;
@@ -1388,7 +1442,7 @@ class _OverlayWordByWordLine extends StatelessWidget {
 
   const _OverlayWordByWordLine({
     required this.line,
-    required this.livePosition,
+    required this.live,
     required this.fontSize,
     required this.isRtl,
     required this.inactiveColor,
@@ -1405,91 +1459,191 @@ class _OverlayWordByWordLine extends StatelessWidget {
       height: 1.25,
     );
 
-    final textShadows = [
-      Shadow(
-        color: isTransparent
-            ? Colors.black87
-            : scheme.primary.withValues(alpha: 0.45),
-        blurRadius: isTransparent ? 10 : 12,
-        offset: isTransparent ? const Offset(0, 1.5) : Offset.zero,
-      ),
-    ];
-
+    final words = line.words;
     return Directionality(
       textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
       child: Wrap(
         alignment: WrapAlignment.center,
         spacing: 0,
         runSpacing: 4,
-        children: line.words.map((word) {
-          final totalMs = (word.endTime - word.startTime).inMilliseconds.clamp(
-            1,
-            60000,
-          );
-          final elapsedMs = (livePosition - word.startTime).inMilliseconds;
-          final progress = (elapsedMs / totalMs).clamp(0.0, 1.0);
-          final isCurrentlySinging = progress > 0.0 && progress < 1.0;
-
-          final label = word.text.endsWith(' ') ? word.text : '${word.text} ';
-
-          return AnimatedContainer(
-            duration: const Duration(milliseconds: 110),
-            transform: Matrix4.translationValues(
-              0,
-              isCurrentlySinging ? -2.5 : 0.0,
-              0,
+        children: [
+          for (var i = 0; i < words.length; i++)
+            _OverlayAnimatedWord(
+              word: words[i],
+              isLast: i == words.length - 1,
+              live: live,
+              baseStyle: baseStyle,
+              activeColor: scheme.primary,
+              inactiveColor: inactiveColor,
+              isRtl: isRtl,
+              isTransparent: isTransparent,
+              fontSize: fontSize,
             ),
-            child: progress <= 0.0
-                ? Text(
-                    label,
-                    style: baseStyle?.copyWith(
-                      color: inactiveColor,
-                      shadows: isTransparent
-                          ? const [
-                              Shadow(
-                                color: Colors.black87,
-                                blurRadius: 8,
-                                offset: Offset(0, 1),
-                              ),
-                            ]
-                          : null,
-                    ),
-                  )
-                : progress >= 1.0
-                ? Text(
-                    label,
-                    style: baseStyle?.copyWith(
-                      color: scheme.primary,
-                      shadows: textShadows,
-                    ),
-                  )
-                : ShaderMask(
-                    blendMode: BlendMode.srcIn,
-                    shaderCallback: (bounds) {
-                      return LinearGradient(
-                        begin: isRtl
-                            ? Alignment.centerRight
-                            : Alignment.centerLeft,
-                        end: isRtl
-                            ? Alignment.centerLeft
-                            : Alignment.centerRight,
-                        stops: [
-                          (progress - 0.03).clamp(0.0, 1.0),
-                          (progress + 0.03).clamp(0.0, 1.0),
-                        ],
-                        colors: [scheme.primary, inactiveColor],
-                      ).createShader(bounds);
-                    },
-                    child: Text(
-                      label,
-                      style: baseStyle?.copyWith(
-                        color: Colors.white,
-                        shadows: textShadows,
-                      ),
-                    ),
-                  ),
-          );
-        }).toList(),
+        ],
+      ),
+    );
+  }
+}
+
+/// One word in the overlay's active lyric line. It listens to the shared
+/// position notifier directly and only calls setState while the word is being
+/// sung, so inactive and completed words cost nothing per tick. The fill edge
+/// is feathered with a bright leading glint and the whole word drifts up very
+/// slightly on a bell curve, giving the sweep a smooth, continuous motion
+/// instead of switching styles at word boundaries.
+class _OverlayAnimatedWord extends StatefulWidget {
+  final LyricWord word;
+  final bool isLast;
+  final ValueListenable<Duration> live;
+  final TextStyle? baseStyle;
+  final Color activeColor;
+  final Color inactiveColor;
+  final bool isRtl;
+  final bool isTransparent;
+  final double fontSize;
+
+  const _OverlayAnimatedWord({
+    required this.word,
+    required this.isLast,
+    required this.live,
+    required this.baseStyle,
+    required this.activeColor,
+    required this.inactiveColor,
+    required this.isRtl,
+    required this.isTransparent,
+    required this.fontSize,
+  });
+
+  @override
+  State<_OverlayAnimatedWord> createState() => _OverlayAnimatedWordState();
+}
+
+class _OverlayAnimatedWordState extends State<_OverlayAnimatedWord> {
+  double _progress = 0.0;
+  bool _isSinging = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.live.addListener(_onPositionChanged);
+    _progress = _computeProgress();
+    _isSinging = _progress > 0.0 && _progress < 1.0;
+  }
+
+  @override
+  void didUpdateWidget(covariant _OverlayAnimatedWord oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.live != widget.live) {
+      oldWidget.live.removeListener(_onPositionChanged);
+      widget.live.addListener(_onPositionChanged);
+    }
+    if (oldWidget.word != widget.word ||
+        oldWidget.live != widget.live ||
+        oldWidget.isLast != widget.isLast ||
+        oldWidget.isTransparent != widget.isTransparent) {
+      _progress = _computeProgress();
+      _isSinging = _progress > 0.0 && _progress < 1.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.live.removeListener(_onPositionChanged);
+    super.dispose();
+  }
+
+  double _computeProgress() {
+    final totalMs = (widget.word.endTime - widget.word.startTime).inMilliseconds
+        .clamp(1, 60000);
+    final elapsedMs =
+        (widget.live.value - widget.word.startTime).inMilliseconds;
+    return (elapsedMs / totalMs).clamp(0.0, 1.0);
+  }
+
+  void _onPositionChanged() {
+    final progress = _computeProgress();
+    final singing = progress > 0.0 && progress < 1.0;
+    if (!singing && !_isSinging) return;
+    setState(() {
+      _progress = progress;
+      _isSinging = singing;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final label = widget.isLast
+        ? widget.word.text.trimRight()
+        : (widget.word.text.endsWith(' ')
+              ? widget.word.text
+              : '${widget.word.text} ');
+    if (label.isEmpty) return const SizedBox.shrink();
+
+    final isTransparent = widget.isTransparent;
+    final inactiveShadows = isTransparent
+        ? const [
+            Shadow(color: Colors.black87, blurRadius: 8, offset: Offset(0, 1)),
+          ]
+        : null;
+    final activeShadows = [
+      Shadow(
+        color: isTransparent
+            ? Colors.black87
+            : widget.activeColor.withValues(alpha: 0.45),
+        blurRadius: isTransparent ? 10 : 12,
+        offset: isTransparent ? const Offset(0, 1.5) : Offset.zero,
+      ),
+    ];
+
+    Widget styled(String text, {required bool active}) {
+      return Text(
+        text,
+        style: widget.baseStyle?.copyWith(
+          color: active ? widget.activeColor : widget.inactiveColor,
+          shadows: active ? activeShadows : inactiveShadows,
+        ),
+      );
+    }
+
+    final progress = _progress;
+    if (progress <= 0.0) return styled(label, active: false);
+    if (progress >= 1.0) return styled(label, active: true);
+
+    final wave = math.sin(progress * math.pi);
+    final bell = wave * wave;
+    final highlight = Color.lerp(
+      widget.activeColor,
+      Colors.white,
+      (isTransparent ? 0.16 : 0.38) * wave,
+    )!;
+    final start = (progress - 0.14).clamp(0.0, 1.0);
+    final end = (progress + 0.06).clamp(0.0, 1.0);
+
+    final swept = ShaderMask(
+      blendMode: BlendMode.srcIn,
+      shaderCallback: (bounds) {
+        return LinearGradient(
+          begin: widget.isRtl ? Alignment.centerRight : Alignment.centerLeft,
+          end: widget.isRtl ? Alignment.centerLeft : Alignment.centerRight,
+          stops: [0.0, start, progress, end, 1.0],
+          colors: [
+            widget.activeColor,
+            widget.activeColor,
+            highlight,
+            widget.inactiveColor,
+            widget.inactiveColor,
+          ],
+        ).createShader(bounds);
+      },
+      child: styled(label, active: true),
+    );
+
+    return Transform.translate(
+      offset: Offset(0, -widget.fontSize * 0.04 * bell),
+      child: Transform.scale(
+        scale: 1.0 + 0.025 * bell,
+        alignment: Alignment.bottomCenter,
+        child: swept,
       ),
     );
   }

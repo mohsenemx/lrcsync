@@ -24,7 +24,6 @@ class LyricsOverlayBridge extends ChangeNotifier {
   StreamSubscription<dynamic>? _cmdSub;
   StreamSubscription<dynamic>? _overlaySub;
   bool _isOverlayActive = false;
-  String? _lastAutoFetchedTrackKey;
   int _lastHandledReqId = -1;
 
   LyricsOverlayBridge({
@@ -226,17 +225,7 @@ class LyricsOverlayBridge extends ChangeNotifier {
     );
     if (!_isOverlayActive && overlayPort == null) return;
 
-    final track = nowPlayingController.currentTrack;
-    if (track != null) {
-      final trackKey = '${track.title}_${track.artist}';
-      if (_lastAutoFetchedTrackKey != trackKey &&
-          nowPlayingController.lyricsResult == null &&
-          !nowPlayingController.isFetchingLyrics) {
-        _lastAutoFetchedTrackKey = trackKey;
-        nowPlayingController.fetchLyrics(settingsController);
-      }
-    }
-
+    unawaited(nowPlayingController.autoFetchLyricsIfNeeded(settingsController));
     _pushStateToOverlay();
   }
 
@@ -269,6 +258,7 @@ class LyricsOverlayBridge extends ChangeNotifier {
           'appFont': settingsController.appFont.name,
           'lyricsFontSize': settingsController.lyricsFontSize,
           'blurInactiveLyrics': settingsController.blurInactiveLyrics,
+          'lyricsOffsetSeconds': settingsController.lyricsOffsetSeconds,
           'overlayShape': settingsController.overlayShape.name,
           'overlayBackgroundStyle':
               settingsController.overlayBackgroundStyle.name,

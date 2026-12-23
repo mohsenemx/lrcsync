@@ -82,18 +82,30 @@ class MainActivity : FlutterActivity() {
 
                 "hasAudioPermission" -> result.success(hasAudioAndWritePermission())
                 "requestAudioPermission" -> {
-                    if (!hasReadAudioPermission()) {
-                        pendingPermResult = result
-                        ActivityCompat.requestPermissions(
-                            this,
-                            arrayOf(requiredAudioPermission),
-                            AUDIO_PERM_CODE
-                        )
-                    } else if (!hasAllFilesWriteAccess()) {
-                        openAllFilesAccessSettings()
-                        result.success(false)
-                    } else {
+                    if (hasAudioAndWritePermission()) {
                         result.success(true)
+                    } else {
+                        val missingPermissions = mutableListOf<String>()
+                        if (!hasReadAudioPermission()) {
+                            missingPermissions.add(requiredAudioPermission)
+                        }
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+                            !hasAllFilesWriteAccess()
+                        ) {
+                            missingPermissions.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
+
+                        if (missingPermissions.isNotEmpty()) {
+                            pendingPermResult = result
+                            ActivityCompat.requestPermissions(
+                                this,
+                                missingPermissions.toTypedArray(),
+                                AUDIO_PERM_CODE
+                            )
+                        } else {
+                            openAllFilesAccessSettings()
+                            result.success(false)
+                        }
                     }
                 }
 
@@ -796,13 +808,14 @@ class MainActivity : FlutterActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == AUDIO_PERM_CODE) {
-            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            if (granted && !hasAllFilesWriteAccess()) {
+            val audioGranted = hasReadAudioPermission()
+            val writeGranted = hasAllFilesWriteAccess()
+            if (audioGranted && !writeGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 openAllFilesAccessSettings()
             }
-            pendingPermResult?.success(granted && hasAllFilesWriteAccess())
+            pendingPermResult?.success(audioGranted && writeGranted)
             pendingPermResult = null
-            if (granted) startListening()
+            if (audioGranted) startListening()
         }
     }
 

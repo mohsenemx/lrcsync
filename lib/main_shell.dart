@@ -40,32 +40,46 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     super.initState();
     _pageController = PageController(initialPage: 0);
     WidgetsBinding.instance.addObserver(this);
-    _initAndShowPermissionsModal();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _runStartupFlow();
+    });
   }
 
-  Future<void> _initAndShowPermissionsModal() async {
+  Future<void> _runStartupFlow() async {
     await widget.nowPlayingController.initialize();
     if (!mounted) return;
 
     if (!widget.nowPlayingController.hasShownInitialModal &&
         !widget.nowPlayingController.hasAllPermissions) {
       widget.nowPlayingController.markInitialModalShown();
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (mounted) {
-          await PermissionsModal.showIfNeeded(
-            context,
-            widget.nowPlayingController,
-          );
-        }
-      });
+      await PermissionsModal.showIfNeeded(context, widget.nowPlayingController);
+      if (!mounted) return;
     }
 
-    if (mounted) {
-      UpdateService.checkAndShowModalIfNeeded(
-        context,
-        widget.nowPlayingController.mediaService,
-        settings: widget.settingsController,
-      );
+    await _showBatchDownloadTipIfNeeded();
+    if (!mounted) return;
+
+    UpdateService.checkAndShowModalIfNeeded(
+      context,
+      widget.nowPlayingController.mediaService,
+      settings: widget.settingsController,
+    );
+  }
+
+  Future<void> _showBatchDownloadTipIfNeeded() async {
+    if (widget.settingsController.hasSeenBatchDownloadPrompt) return;
+
+    final openLibrary = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => _BatchDownloadTipDialog(
+        onOpenLibrary: () => Navigator.of(dialogContext).pop(true),
+      ),
+    );
+    if (!mounted) return;
+
+    widget.settingsController.markBatchDownloadPromptSeen();
+    if (openLibrary == true) {
+      await _onNavBarTapped(2);
     }
   }
 
@@ -79,7 +93,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      widget.nowPlayingController.checkPermissions();
+      widget.nowPlayingController.refreshTrack();
       widget.libraryController.loadTracks();
     }
   }
@@ -108,8 +122,8 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       curve: Curves.easeOutCubic,
     );
 
-    if (mounted && currentAnimId == _navAnimationId) {
-      _isAnimatingFromNavBar = false;
+    if (mounted && currentAnimId == _navAnimationId && _isAnimatingFromNavBar) {
+      setState(() => _isAnimatingFromNavBar = false);
     }
   }
 
@@ -128,14 +142,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
         final distance = pageOffset.abs().clamp(0.0, 1.0);
         final scale = 1.0 - (distance * 0.07);
-        final opacity = 1.0 - (distance * 0.55);
 
-        return Opacity(
-          opacity: opacity,
-          child: Transform.scale(scale: scale, child: pageChild),
-        );
+        // Scale-only transition: wrapping whole pages (Live Lyrics especially)
+        // in a partial-opacity layer forces expensive offscreen compositing on
+        // every frame of the slide. The PageView slide plus this gentle scale
+        // already reads as a smooth transition.
+        return Transform.scale(scale: scale, child: pageChild);
       },
-      child: _KeepAlivePage(child: child),
+      // The page sits behind a repaint boundary so the per-frame scale only
+      // updates a transform layer instead of repainting the whole screen.
+      child: RepaintBoundary(child: _KeepAlivePage(child: child)),
     );
   }
 
@@ -168,7 +184,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               controller: widget.nowPlayingController,
               settings: widget.settingsController,
               overlayBridge: widget.overlayBridge,
-              isActive: safeIndex == 1,
+              // Keep the lyric/ambient tickers parked until the tab slide has
+              // finished so the transition itself stays smooth, then resync.
+              isActive: safeIndex == 1 && !_isAnimatingFromNavBar,
             ),
           ),
           _buildAnimatedPage(
@@ -214,5 +232,48 @@ class _KeepAlivePageState extends State<_KeepAlivePage>
   Widget build(BuildContext context) {
     super.build(context);
     return widget.child;
+  }
+}
+
+class _BatchDownloadTipDialog extends StatelessWidget {
+  final VoidCallback onOpenLibrary;
+
+  const _BatchDownloadTipDialog({required this.onOpenLibrary});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      icon: CircleAvatar(
+        radius: 28,
+        backgroundColor: scheme.primaryContainer,
+        child: Icon(
+          Icons.downloading_rounded,
+          color: scheme.onPrimaryContainer,
+          size: 28,
+        ),
+      ),
+      title: const Text('Batch Download Lyrics', textAlign: TextAlign.center),
+      content: Text(
+        'You can now fetch synced lyrics for your whole local library at once.\n\nOpen Local Library and tap the download icon at the top to batch download lyrics, skip songs that already have .lrc files, and choose a delay between requests to avoid rate limits.',
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: scheme.onSurfaceVariant,
+          height: 1.45,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Got it'),
+        ),
+        FilledButton(
+          onPressed: onOpenLibrary,
+          child: const Text('Open Library'),
+        ),
+      ],
+    );
   }
 }

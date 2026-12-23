@@ -25,6 +25,7 @@ class NowPlayingController extends ChangeNotifier {
   bool _isFetchingLyrics = false;
   String? _lyricsError;
   bool _isSavingLyrics = false;
+  String? _lastAutoFetchedTrackKey;
 
   NowPlayingController(this.mediaService, {LyricsService? lyricsService})
     : lyricsService = lyricsService ?? LyricsService();
@@ -59,6 +60,16 @@ class NowPlayingController extends ChangeNotifier {
       _hasOverlayPermission = false;
     }
     notifyListeners();
+  }
+
+  /// Re-checks permissions and re-attaches the native media session listener.
+  /// Needed after notification access is granted from system settings.
+  Future<void> refreshTrack() async {
+    await checkPermissions();
+    if (!_hasNotificationAccess) return;
+    try {
+      await mediaService.refreshTrack();
+    } catch (_) {}
   }
 
   Future<void> requestAudioPermission() async {
@@ -96,28 +107,59 @@ class NowPlayingController extends ChangeNotifier {
     _lyricsError = null;
     notifyListeners();
 
-    final result = await lyricsService.fetchLyrics(
-      track: track,
-      providersInOrder: settings.activeProvidersInOrder,
-      useFallback: settings.useFallbackProvider,
-      preferLocalFirst: shouldCheckLocalFirst,
-      preferStandardLrc: settings.preferStandardLrcOverElrc,
-      mediaService: mediaService,
-      customTitle: customTitle,
-      customArtist: customArtist,
-      customAlbum: customAlbum,
-    );
+    try {
+      final result = await lyricsService.fetchLyrics(
+        track: track,
+        providersInOrder: settings.activeProvidersInOrder,
+        useFallback: settings.useFallbackProvider,
+        preferLocalFirst: shouldCheckLocalFirst,
+        preferStandardLrc: settings.preferStandardLrcOverElrc,
+        mediaService: mediaService,
+        customTitle: customTitle,
+        customArtist: customArtist,
+        customAlbum: customAlbum,
+      );
 
-    _isFetchingLyrics = false;
-    if (result != null) {
-      _lyricsResult = result;
-    } else {
-      final queriedTitle = customTitle?.isNotEmpty == true
-          ? customTitle!
-          : track.title;
-      _lyricsError = 'No lyrics found online for "$queriedTitle".';
+      if (result != null) {
+        _lyricsResult = result;
+      } else {
+        final queriedTitle = customTitle?.isNotEmpty == true
+            ? customTitle!
+            : track.title;
+        _lyricsError = 'No lyrics found online for "$queriedTitle".';
+      }
+    } finally {
+      _isFetchingLyrics = false;
+      notifyListeners();
     }
-    notifyListeners();
+  }
+
+  /// Auto-fetch lyrics for the current track at most once per track identity,
+  /// retrying after a failed/empty attempt when the app state changes again.
+  Future<void> autoFetchLyricsIfNeeded(AppSettingsController settings) async {
+    final track = _currentTrack;
+    if (track == null) {
+      _lastAutoFetchedTrackKey = null;
+      return;
+    }
+
+    final trackKey = track.identityKey;
+    if (_lastAutoFetchedTrackKey == trackKey ||
+        _lyricsResult != null ||
+        _isFetchingLyrics) {
+      return;
+    }
+
+    _lastAutoFetchedTrackKey = trackKey;
+    try {
+      await fetchLyrics(settings);
+    } catch (_) {}
+
+    if (_currentTrack?.identityKey == trackKey &&
+        _lyricsResult == null &&
+        _lastAutoFetchedTrackKey == trackKey) {
+      _lastAutoFetchedTrackKey = null;
+    }
   }
 
   Future<SaveLrcResult> saveLyricsToStorage() async {
@@ -169,7 +211,8 @@ class NowPlayingController extends ChangeNotifier {
       final file = File(track.expectedLrcPath!);
       if (await file.exists()) {
         final content = (await file.readAsString()).trim();
-        if (content.isNotEmpty && _currentTrack?.title == track.title) {
+        if (content.isNotEmpty &&
+            _currentTrack?.identityKey == track.identityKey) {
           _lyricsResult = LyricsResult(
             content: content,
             syncType: ParsedLyrics.detectSyncType(content),
@@ -189,7 +232,7 @@ class NowPlayingController extends ChangeNotifier {
     );
     if (cached != null &&
         cached.trim().isNotEmpty &&
-        _currentTrack?.title == track.title) {
+        _currentTrack?.identityKey == track.identityKey) {
       final clean = cached.trim();
       _lyricsResult = LyricsResult(
         content: clean,
@@ -203,15 +246,14 @@ class NowPlayingController extends ChangeNotifier {
   void _startListening() {
     _subscription?.cancel();
     _subscription = mediaService.trackStream.listen((track) {
-      final trackChanged =
-          _currentTrack?.title != track?.title ||
-          _currentTrack?.artist != track?.artist;
+      final trackChanged = _currentTrack?.identityKey != track?.identityKey;
 
       _currentTrack = track;
       if (trackChanged) {
         _lyricsResult = null;
         _lyricsError = null;
         _isFetchingLyrics = false;
+        _lastAutoFetchedTrackKey = null;
         if (track != null) {
           _autoLoadStoredLyricsForTrack(track);
         }

@@ -1,0 +1,38 @@
+# F-Droid build metadata. Modern fdroidserver reads this file directly from the
+# app's source repo; for the fdroiddata merge request it is copied to
+# metadata/com.github.lrcsync.yml and store-side fields (Categories, Summary,
+# Description, icon, AllowedAPKSigningKeys) are added there.
+# Docs: https://docs.f-droid.org/en/latest/Building_for_F-Droid.html
+#
+# Keep the pinned Flutter commit below in sync with the `version.revision` in
+# .metadata and the `flutter-version` in .github/workflows/*.yml when updating.
+#
+# The --dart-define=FDROID=true flag disables the in-app GitHub self-updater so
+# the F-Droid build complies with store policy (updates go through the store).
+# GitHub Actions release builds intentionally omit it, keeping self-update on.
+
+RepoType: git
+Repo: https://github.com/mohsenemx/lrcsync
+
+License: MIT
+Categories:
+  - Multimedia
+
+MaintainerNotes: |
+  Flutter app. android/gradlew, gradlew.bat and gradle-wrapper.jar are not
+  committed (and the build server deletes them); the Flutter tool recreates the
+  wrapper from its own SDK artifacts during the build. The 8 GB Gradle heap in
+  android/gradle.properties is lowered to 4 GB for the build VM. A universal
+  APK is produced; add --split-per-abi later only with per-ABI versionCodes.
+
+Builds:
+  - versionName: 1.4.0
+    versionCode: 13
+    commit: v1.4.0
+    srclibs:
+      - flutter@abaf9c523780a608bd46686fd5e53740a07077f8
+    prebuild: >-
+      sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4G/' android/gradle.properties &&
+      $flutter/bin/flutter --version
+    build: $flutter/bin/flutter build apk --release --dart-define=FDROID=true
+    output: build/app/outputs/flutter-apk/app-release.apk

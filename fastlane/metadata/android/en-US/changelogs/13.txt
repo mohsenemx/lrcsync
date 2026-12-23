@@ -1,0 +1,5 @@
+Now Playing redesigned with a compact playback status pill and a cleaner lyrics workspace.
+Live Lyrics is much faster: lazy loading, smooth word-by-word animation, and a global lyrics timing offset.
+Redesigned batch lyrics downloader, plus glass-style app bar and floating navigation.
+Floating Lyrics now explains when the display-over-other-apps permission is missing.
+Various performance improvements and bug fixes.

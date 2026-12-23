@@ -105,6 +105,18 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
             Expanded(
               child: FilledButton.icon(
                 onPressed: widget.isFetchingLyrics ? null : _triggerFetch,
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  textStyle: textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
                 icon: widget.isFetchingLyrics
                     ? const SizedBox(
                         width: 18,
@@ -124,6 +136,8 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
                             : (widget.lyricsResult == null
                                   ? 'Fetch Lyrics'
                                   : 'Re-fetch Lyrics')),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
             ),
@@ -133,6 +147,11 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
                   ? 'Hide Editor'
                   : 'Edit Title / Artist / Album',
               isSelected: _showManualEditor,
+              style: IconButton.styleFrom(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+              ),
               onPressed: () {
                 setState(() => _showManualEditor = !_showManualEditor);
               },
@@ -148,10 +167,11 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
           const SizedBox(height: 12),
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 15),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
             decoration: BoxDecoration(
               color: scheme.errorContainer,
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: scheme.error.withValues(alpha: 0.18)),
             ),
             child: Row(
               children: [
@@ -160,7 +180,7 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
                   color: scheme.onErrorContainer,
                   size: 20,
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 9),
                 Expanded(
                   child: Text(
                     widget.lyricsError!,
@@ -269,30 +289,41 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
         if (widget.lyricsResult != null) ...[
           const SizedBox(height: 20),
           const Divider(),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Icon(
-                    widget.lyricsResult!.isWordSynced
-                        ? Icons.auto_awesome_rounded
-                        : (widget.lyricsResult!.isSynced
-                              ? Icons.timer_outlined
-                              : Icons.subject_rounded),
-                    size: 18,
-                    color: scheme.primary,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    widget.lyricsResult!.syncType.label,
-                    style: textTheme.labelLarge?.copyWith(
-                      color: scheme.primary,
-                      fontWeight: FontWeight.bold,
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(100),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      widget.lyricsResult!.isWordSynced
+                          ? Icons.auto_awesome_rounded
+                          : (widget.lyricsResult!.isSynced
+                                ? Icons.timer_outlined
+                                : Icons.subject_rounded),
+                      size: 16,
+                      color: scheme.onPrimaryContainer,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 6),
+                    Text(
+                      widget.lyricsResult!.syncType.label,
+                      style: textTheme.labelMedium?.copyWith(
+                        color: scheme.onPrimaryContainer,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(width: 8),
               Flexible(
@@ -303,16 +334,26 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
                   textAlign: TextAlign.end,
                   style: textTheme.labelMedium?.copyWith(
                     color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           SizedBox(
             width: double.infinity,
             child: FilledButton.tonalIcon(
               onPressed: widget.isSavingLyrics ? null : widget.onSaveLyrics,
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                textStyle: textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
               icon: widget.isSavingLyrics
                   ? const SizedBox(
                       width: 18,
@@ -325,21 +366,23 @@ class _LyricsWorkspaceState extends State<LyricsWorkspace> {
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           Container(
             width: double.infinity,
             constraints: const BoxConstraints(maxHeight: 260),
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: scheme.surface,
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.4),
+              ),
             ),
             child: SingleChildScrollView(
               child: SelectableText(
                 widget.lyricsResult!.content,
                 style: textTheme.bodyMedium?.copyWith(
                   fontFamily: 'JetBrainsMono',
-
                   height: 1.5,
                 ),
               ),

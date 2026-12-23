@@ -32,8 +32,44 @@ class TrackInfo {
     this.localLrcType,
   });
 
-  /// True when the song is not in local MediaStore (e.g. Spotify, YT Music, Telegram)
-  bool get isStreamingOrExternal => filePath == null || filePath!.isEmpty;
+  /// Stable key for the active track's identity, excluding playback fields
+  /// (position, timestamp) that change on every state update.
+  String get identityKey => [
+    title,
+    artist,
+    album,
+    albumId?.toString() ?? '',
+    filePath ?? '',
+    playerPackage ?? '',
+  ].join('\u0000');
+
+  /// Player packages that stream from remote services even when a matching
+  /// local audio file happens to exist in MediaStore.
+  static const List<String> _streamingPackageHints = [
+    'spotify',
+    'youtube',
+    'telegram',
+    'nekogram',
+    'soundcloud',
+    'apple.android.music',
+    'deezer',
+    'tidal',
+    'amazon.mp3',
+    'jiosaavn',
+    'saavn',
+    'gaana',
+  ];
+
+  bool get _isStreamingApp {
+    final pkg = (playerPackage ?? '').toLowerCase();
+    return pkg.isNotEmpty &&
+        _streamingPackageHints.any((hint) => pkg.contains(hint));
+  }
+
+  /// True when the song is not in local MediaStore (e.g. Spotify, YT Music,
+  /// Telegram), even if a same-title local track was matched for cover art.
+  bool get isStreamingOrExternal =>
+      _isStreamingApp || filePath == null || filePath!.isEmpty;
 
   /// Friendly display name of the source player app
   String get sourceAppName {

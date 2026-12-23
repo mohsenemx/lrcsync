@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -9,11 +10,23 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../../../core/settings/app_settings_controller.dart';
 import '../../../../core/utils/rtl_helper.dart';
 import '../../../../core/widgets/album_art_view.dart';
+import '../../../../core/widgets/glass_app_bar.dart';
 import '../../../now_playing/data/models/parsed_lyrics.dart';
 import '../../../now_playing/data/models/track_info.dart';
 import '../../../now_playing/presentation/controllers/now_playing_controller.dart';
 import '../../data/services/lyrics_overlay_bridge.dart';
 import '../widgets/lyrics_screenshot_sheet.dart';
+
+// Shared depth-of-field filters. Allocating one per line per build is pure
+// garbage on a mid-range device; every blurred line reuses these two.
+final ui.ImageFilter _inactiveBlurNear = ui.ImageFilter.blur(
+  sigmaX: 1.8,
+  sigmaY: 1.8,
+);
+final ui.ImageFilter _inactiveBlurFar = ui.ImageFilter.blur(
+  sigmaX: 3.2,
+  sigmaY: 3.2,
+);
 
 class LiveLyricsScreen extends StatefulWidget {
   final NowPlayingController controller;
@@ -44,34 +57,36 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
   // Bumped whenever the sung line actually moves; the background turns each bump
   // into one soft swell.
   int _pulseToken = 0;
-  String? _lastAutoFetchedTrackKey;
   String? _lastLiveTrackKey;
   List<GlobalKey> _lineKeys = [];
   int _lastLineCount = 0;
+  ParsedLyrics? _lastParsedForKeys;
 
-  // Every lyric frame is a pure function of the playback position, so the
-  // notifier publishes at most ~30 times a second instead of once per ticker
-  // frame: the same visuals for half the repaints. While the track is paused
-  // or absent, nothing changes and nothing is published at all.
-  static const int _minPublishDeltaMs = 33;
+  // Heights recorded by built rows so a far-away seek through the lazy lyric
+  // list can estimate an offset before the target row exists.
+  final Map<int, double> _lineHeights = {};
+
+  // Publish on every vsync (~60fps) so karaoke sweeps and per-letter swells
+  // track the display instead of stepping at 30fps. Only the active word
+  // rebuilds per tick (see _AnimatedWord); the rest of the screen stays still.
+  static const int _minPublishDeltaMs = 16;
   int _lastPublishedMs = -999999999;
   int _lastTickWallMs = -999999999;
   bool _forceNextTick = false;
 
   // Playback position is published through a notifier so that per-frame
-  // motion (the active line's fill, the seek bar) repaints only the widgets
-  // that draw it, instead of rebuilding the whole screen 60 times a second.
+  // motion (the seek bar) repaints only the widgets that draw it, instead of
+  // rebuilding the whole screen 60 times a second. `_lyricLive` carries the
+  // same timeline shifted by the global lyrics offset for lyric rendering.
   final ValueNotifier<Duration> _live = ValueNotifier(Duration.zero);
+  final ValueNotifier<Duration> _lyricLive = ValueNotifier(Duration.zero);
+  int _lastPublishedOffsetMs = 0;
 
-  // Shared depth-of-field filters (see _buildLyricsBody).
-  static final ui.ImageFilter _blurNear = ui.ImageFilter.blur(
-    sigmaX: 1.8,
-    sigmaY: 1.8,
-  );
-  static final ui.ImageFilter _blurFar = ui.ImageFilter.blur(
-    sigmaX: 3.2,
-    sigmaY: 3.2,
-  );
+  // The lyric list is expensive to construct (image filters, gesture areas,
+  // per-word animation widgets). Cache the built subtree so tab switches and
+  // unrelated screen rebuilds reuse it instead of rebuilding every line.
+  Object? _lyricsBodyCacheKey;
+  Widget? _lyricsBodyCache;
 
   // The ticker only runs while this tab is the visible one and the app is
   // in the foreground; the PageView keeps this screen alive, so without
@@ -100,6 +115,27 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
 
   Future<void> _handleToggleOverlay() async {
     final wasActive = widget.overlayBridge.isOverlayActive;
+    if (!wasActive && !widget.controller.hasOverlayPermission) {
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: const Text(
+            'Enable "Display over other apps" permission to use Floating Lyrics.',
+          ),
+          action: SnackBarAction(
+            label: 'Enable',
+            onPressed: () {
+              unawaited(widget.controller.requestOverlayPermission());
+            },
+          ),
+        ),
+      );
+      return;
+    }
+
     final isNowActive = await widget.overlayBridge.toggleOverlay();
 
     if (!wasActive && !isNowActive && mounted) {
@@ -139,6 +175,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     widget.controller.removeListener(_onControllerChanged);
     _ticker.dispose();
     _live.dispose();
+    _lyricLive.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -186,11 +223,12 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
   void _onControllerChanged() {
     final track = widget.controller.currentTrack;
     if (track == null) {
+      _lastLiveTrackKey = null;
       _activeLineIndex = -1;
       return;
     }
 
-    final trackKey = '${track.title}_${track.artist}';
+    final trackKey = track.identityKey;
 
     // A new (or externally seeked/paused) track must move the fill right away,
     // whether or not the ticker is currently allowed to run.
@@ -202,17 +240,12 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
       );
     }
 
-    if (_lastAutoFetchedTrackKey != trackKey &&
-        widget.controller.lyricsResult == null &&
-        !widget.controller.isFetchingLyrics) {
-      _lastAutoFetchedTrackKey = trackKey;
-      widget.controller.fetchLyrics(widget.settings);
-    }
+    unawaited(widget.controller.autoFetchLyricsIfNeeded(widget.settings));
   }
 
   void _onTick(Duration elapsed) {
-    // Wall-clock gate: everything below only needs to run ~30 times a second,
-    // so the other ticker callbacks cost one integer comparison.
+    // Wall-clock gate: everything below only needs to run once per vsync,
+    // so a high-refresh display doesn't double the lyric rebuild rate.
     final nowMs = elapsed.inMilliseconds;
     if (!_forceNextTick && nowMs - _lastTickWallMs < _minPublishDeltaMs) {
       return;
@@ -226,12 +259,13 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     // While the user scrubs, the dragged position wins over the extrapolated
     // one, so the lyrics preview the seek.
     final newPos = _draggingPosition ?? track.estimatedLivePosition;
+    final lyricPos = widget.settings.lyricsPositionFromPlayback(newPos);
     final parsed = widget.controller.lyricsResult?.parsed;
 
     int newActiveIndex = -1;
     if (parsed != null && parsed.syncType != LyricsSyncType.plain) {
       for (var i = 0; i < parsed.lines.length; i++) {
-        if (newPos >= parsed.lines[i].startTime) {
+        if (lyricPos >= parsed.lines[i].startTime) {
           newActiveIndex = i;
         } else {
           break;
@@ -240,7 +274,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     }
 
     // Steady state: publish the position on the notifier only. The active
-    // line and the seek bar listen to it; the rest of the screen (every
+    // word and the seek bar listen to it; the rest of the screen (every
     // other lyric line, the track island chrome) is left untouched.
     _publishPosition(newPos);
 
@@ -256,14 +290,21 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
   }
 
   // Every lyric frame is a pure function of the playback position, so the
-  // notifier publishes at most ~30 times a second instead of once per ticker
-  // frame: the same visuals for half the repaints. While the track is paused
+  // notifier publishes at most once per vsync. While the track is paused
   // or absent, nothing changes and nothing is published at all.
   void _publishPosition(Duration position, {bool force = false}) {
-    final ms = position.inMilliseconds;
-    if (!force && (ms - _lastPublishedMs).abs() < _minPublishDeltaMs) return;
+    final offsetMs = widget.settings.lyricsOffsetMs;
+    final lyricPosition = position - Duration(milliseconds: offsetMs);
+    final ms = lyricPosition.inMilliseconds;
+    if (!force &&
+        offsetMs == _lastPublishedOffsetMs &&
+        (ms - _lastPublishedMs).abs() < _minPublishDeltaMs) {
+      return;
+    }
+    _lastPublishedOffsetMs = offsetMs;
     _lastPublishedMs = ms;
     _live.value = position;
+    _lyricLive.value = lyricPosition;
   }
 
   /// Republish position after the ticker was paused (hidden tab / background)
@@ -290,7 +331,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     }
   }
 
-  void _scrollToActiveLine(int index) {
+  void _scrollToActiveLine(int index, {int attempt = 0}) {
     if (index < 0 || index >= _lineKeys.length) return;
     // Do not force focus/scroll if the user is currently browsing another tab (e.g. Library or Settings)
     if (!mounted || !widget.isActive) return;
@@ -303,27 +344,106 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
         duration: const Duration(milliseconds: 550),
         curve: Curves.easeOutCubic,
       );
+      return;
     }
+
+    // The lyric list is lazy, so a line far from the viewport has no context
+    // yet. Move near an estimated offset, then correct once it is built.
+    if (attempt >= 6 || !_scrollController.hasClients) return;
+    final parsed = widget.controller.lyricsResult?.parsed;
+    if (parsed == null || index >= parsed.lines.length) return;
+
+    // Find the range the lazy list currently has mounted; anchoring the
+    // estimate to the nearest mounted edge keeps it accurate for wrapped or
+    // variable-height lines in the middle of a long song.
+    int? minBuilt;
+    int? maxBuilt;
+    for (var i = 0; i < _lineKeys.length; i++) {
+      if (_lineKeys[i].currentContext != null) {
+        minBuilt ??= i;
+        maxBuilt = i;
+      }
+    }
+
+    final position = _scrollController.position;
+    final averageHeight = _lineHeights.isEmpty
+        ? (widget.settings.lyricsFontSize * 1.35 + 28.0)
+        : _lineHeights.values.reduce((a, b) => a + b) / _lineHeights.length;
+
+    double target;
+    if (maxBuilt != null && index > maxBuilt) {
+      target =
+          position.pixels +
+          (index - maxBuilt) * averageHeight +
+          position.viewportDimension * 0.1;
+    } else if (minBuilt != null && index < minBuilt) {
+      target =
+          position.pixels -
+          (minBuilt - index) * averageHeight -
+          position.viewportDimension * 0.1;
+    } else {
+      final media = MediaQuery.of(context);
+      final topPadding = media.padding.top + media.size.height * 0.14;
+      target =
+          topPadding +
+          averageHeight * index -
+          position.viewportDimension * 0.34;
+    }
+    target = target.clamp(position.minScrollExtent, position.maxScrollExtent);
+
+    if ((target - position.pixels).abs() < 0.5) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.isActive && _activeLineIndex == index) {
+          _scrollToActiveLine(index, attempt: attempt + 1);
+        }
+      });
+      return;
+    }
+
+    _scrollController
+        .animateTo(
+          target,
+          duration: Duration(milliseconds: attempt == 0 ? 360 : 200),
+          curve: Curves.easeOutCubic,
+        )
+        .whenComplete(() {
+          if (!mounted || !widget.isActive || _activeLineIndex != index) {
+            return;
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && widget.isActive && _activeLineIndex == index) {
+              _scrollToActiveLine(index, attempt: attempt + 1);
+            }
+          });
+        });
   }
 
-  void _seekToPosition(Duration target, int lineIndex) {
-    widget.controller.seekTo(target);
-    _publishPosition(target, force: true);
-    setState(() {
-      _scrollToActiveLine(lineIndex);
-      if (_activeLineIndex != lineIndex) {
+  void _recordLineHeight(int index, double height) {
+    if (height > 0) _lineHeights[index] = height;
+  }
+
+  void _seekToPosition(Duration lyricTarget, int lineIndex) {
+    final playbackTarget = widget.settings.playbackPositionForLyrics(
+      lyricTarget,
+    );
+    widget.controller.seekTo(playbackTarget);
+    _publishPosition(playbackTarget, force: true);
+    if (_activeLineIndex != lineIndex) {
+      setState(() {
         _activeLineIndex = lineIndex;
         _pulseToken++;
-      }
-    });
+      });
+    }
+    _scrollToActiveLine(lineIndex);
   }
 
   void _seekFromProgressBar(Duration target) {
+    final lyricTarget = widget.settings.lyricsPositionFromPlayback(target);
     final parsed = widget.controller.lyricsResult?.parsed;
     int targetLineIndex = -1;
     if (parsed != null && parsed.syncType != LyricsSyncType.plain) {
       for (var i = 0; i < parsed.lines.length; i++) {
-        if (target >= parsed.lines[i].startTime) {
+        if (lyricTarget >= parsed.lines[i].startTime) {
           targetLineIndex = i;
         } else {
           break;
@@ -346,10 +466,13 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
     }
   }
 
-  void _ensureLineKeys(int count) {
-    if (_lastLineCount != count) {
+  void _ensureLineKeys(ParsedLyrics parsed) {
+    final count = parsed.lines.length;
+    if (_lastLineCount != count || !identical(_lastParsedForKeys, parsed)) {
       _lastLineCount = count;
+      _lastParsedForKeys = parsed;
       _lineKeys = List.generate(count, (_) => GlobalKey());
+      _lineHeights.clear();
     }
   }
 
@@ -370,7 +493,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
         if (track == null) {
           return Scaffold(
             extendBodyBehindAppBar: true,
-            appBar: AppBar(title: const Text('Live Lyrics')),
+            appBar: const GlassAppBar(title: Text('Live Lyrics')),
             body: Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -394,7 +517,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
 
         final parsed = lyricsResult?.parsed;
         if (parsed != null) {
-          _ensureLineKeys(parsed.lines.length);
+          _ensureLineKeys(parsed);
         }
 
         return Scaffold(
@@ -411,7 +534,7 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
               ),
 
               // 2. Full-Screen Lyrics Viewport
-              Positioned.fill(child: _buildLyricsBody(context, parsed)),
+              Positioned.fill(child: _lyricsBodyFor(context, parsed)),
 
               // 3. Combined Bottom Floating Island (Header + Controls + Progress)
               SafeArea(
@@ -446,6 +569,31 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
         );
       },
     );
+  }
+
+  Widget _lyricsBodyFor(BuildContext context, ParsedLyrics? parsed) {
+    final theme = Theme.of(context);
+    final media = MediaQuery.of(context);
+    final cacheKey = Object.hash(
+      parsed,
+      widget.controller.isFetchingLyrics,
+      widget.controller.lyricsError,
+      widget.settings.centerLyrics,
+      widget.settings.blurInactiveLyrics,
+      widget.settings.lyricsFontSize,
+      widget.settings.animateLetters,
+      _activeLineIndex,
+      theme,
+      media.padding.top,
+      media.size,
+    );
+    if (_lyricsBodyCache != null && _lyricsBodyCacheKey == cacheKey) {
+      return _lyricsBodyCache!;
+    }
+    final body = _buildLyricsBody(context, parsed);
+    _lyricsBodyCacheKey = cacheKey;
+    _lyricsBodyCache = body;
+    return body;
   }
 
   Widget _buildLyricsBody(BuildContext context, ParsedLyrics? parsed) {
@@ -515,10 +663,15 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
       );
     }
 
-    // Synced Mode (Word-by-Word & Line-by-Line)
+    // Synced Mode (Word-by-Word & Line-by-Line). Built lazily so opening the
+    // tab (and switching to it) only builds the handful of visible lines
+    // instead of every line in the song, each with its own blur layer.
     final blurEnabled = widget.settings.blurInactiveLyrics;
     final isCentered = widget.settings.centerLyrics;
-    return SingleChildScrollView(
+    final fontSize = widget.settings.lyricsFontSize;
+    final animateLetters = widget.settings.animateLetters;
+
+    return ListView.builder(
       controller: _scrollController,
       physics: const BouncingScrollPhysics(),
       padding: EdgeInsets.fromLTRB(
@@ -527,114 +680,169 @@ class _LiveLyricsScreenState extends State<LiveLyricsScreen>
         24,
         240,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: List.generate(parsed.lines.length, (index) {
-          final line = parsed.lines[index];
-          final isActive = index == _activeLineIndex;
-          final isPast = index < _activeLineIndex;
-          final distance = (_activeLineIndex - index).abs();
-          final isRtl = RtlHelper.isRtl(line.text);
+      itemCount: parsed.lines.length,
+      itemBuilder: (context, index) {
+        final line = parsed.lines[index];
+        final isActive = index == _activeLineIndex;
+        final isPast = index < _activeLineIndex;
+        final distance = (_activeLineIndex - index).abs();
+        final isRtl = RtlHelper.isRtl(line.text);
+        final blurSigma = (!blurEnabled || isActive)
+            ? 0.0
+            : (distance == 1 ? 1.8 : 3.2);
 
-          // Centering overrides the RTL/LTR side-anchoring in all three spots.
-          final Alignment lineAlignment = isCentered
-              ? Alignment.center
-              : (isRtl ? Alignment.centerRight : Alignment.centerLeft);
-          final TextAlign lineTextAlign = isCentered
-              ? TextAlign.center
-              : (isRtl ? TextAlign.right : TextAlign.left);
+        return _SyncedLyricLine(
+          key: _lineKeys[index],
+          line: line,
+          isActive: isActive,
+          isPast: isPast,
+          distance: distance,
+          isRtl: isRtl,
+          isCentered: isCentered,
+          blurSigma: blurSigma,
+          fontSize: fontSize,
+          animateLetters: animateLetters,
+          live: _lyricLive,
+          onTap: () => _seekToPosition(line.startTime, index),
+          onWordTap: (wordStart) => _seekToPosition(wordStart, index),
+          onHeight: (height) => _recordLineHeight(index, height),
+        );
+      },
+    );
+  }
+}
 
-          // Depth-of-field blur for unfocused lines when enabled
-          final double blurSigma = (!blurEnabled || isActive)
-              ? 0.0
-              : (distance == 1 ? 1.8 : 3.2);
+class _SyncedLyricLine extends StatelessWidget {
+  final LyricLine line;
+  final bool isActive;
+  final bool isPast;
+  final int distance;
+  final bool isRtl;
+  final bool isCentered;
+  final double blurSigma;
+  final double fontSize;
+  final bool animateLetters;
+  final ValueListenable<Duration> live;
+  final VoidCallback onTap;
+  final ValueChanged<Duration> onWordTap;
+  final ValueChanged<double> onHeight;
 
-          Widget lineContent;
-          if (isActive && (line.isInstrumental || line.text.trim().isEmpty)) {
-            // Instrumental/empty line: three dots light up one by one across
-            // the wait. Finishing all three means the next line is due.
-            lineContent = _InstrumentDots(
-              gap: line.endTime - line.startTime,
-              live: _live,
-              lineStart: line.startTime,
-              fontSize: widget.settings.lyricsFontSize,
-            );
-          } else if (line.hasWords && isActive) {
-            lineContent = _WordByWordActiveLine(
-              line: line,
-              live: _live,
-              isRtl: isRtl,
-              fontSize: widget.settings.lyricsFontSize,
-              onWordTap: (wordStart) => _seekToPosition(wordStart, index),
-              isCenter: isCentered,
-              perLetterAnimation: widget.settings.animateLetters,
-            );
-          } else {
-            lineContent = Text(
-              line.text.isEmpty ? '•••' : line.text,
-              textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-              textAlign: lineTextAlign,
-              style: textTheme.headlineSmall?.copyWith(
-                fontFamily: isRtl ? 'Vazirmatn' : null,
-                fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
-                color: isActive ? scheme.primary : scheme.onSurface,
-                height: 1.35,
-                fontSize: widget.settings.lyricsFontSize,
-                shadows: isActive
-                    ? [
-                        Shadow(
-                          color: scheme.primary.withValues(alpha: 0.35),
-                          blurRadius: 18,
-                        ),
-                      ]
-                    : null,
-              ),
-            );
-          }
+  const _SyncedLyricLine({
+    super.key,
+    required this.line,
+    required this.isActive,
+    required this.isPast,
+    required this.distance,
+    required this.isRtl,
+    required this.isCentered,
+    required this.blurSigma,
+    required this.fontSize,
+    required this.animateLetters,
+    required this.live,
+    required this.onTap,
+    required this.onWordTap,
+    required this.onHeight,
+  });
 
-          if (blurSigma > 0) {
-            lineContent = ImageFiltered(
-              // Shared native filters: allocating one per line per rebuild is
-              // pure garbage on a mid-range device.
-              imageFilter: blurSigma <= 2.0 ? _blurNear : _blurFar,
-              child: lineContent,
-            );
-          }
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
 
-          // One raster layer per line: when the active line fills, or a line
-          // change fades/scales several lines, the cached text is re-composited
-          // instead of repainting the whole viewport every frame.
-          lineContent = RepaintBoundary(child: lineContent);
+    // Report the laid-out height once the frame settles so far-away seeks
+    // have a good average to estimate with. No rebuild is triggered.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!context.mounted) return;
+      final height = context.size?.height;
+      if (height != null && height > 0) onHeight(height);
+    });
 
-          return GestureDetector(
-            key: _lineKeys[index],
-            behavior: HitTestBehavior.opaque,
-            onTap: () => _seekToPosition(line.startTime, index),
-            child: Container(
-              width: double.infinity,
-              alignment: lineAlignment,
-              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
-              child: AnimatedScale(
-                // Neutralized when centered (kept, not removed): scaling
-                // around Alignment.center spreads words sideways away from
-                // the center, which reads as a shift. Side-anchored modes
-                // keep the pop, where the anchored edge stays pinned.
-                scale: isCentered ? 1.0 : (isActive ? 1.03 : 0.94),
-                alignment: lineAlignment,
-                duration: const Duration(milliseconds: 450),
-                curve: Curves.easeOutCubic,
-                child: AnimatedOpacity(
-                  duration: const Duration(milliseconds: 450),
-                  curve: Curves.easeOutCubic,
-                  opacity: isActive
-                      ? 1.0
-                      : (isPast ? 0.32 : (distance == 1 ? 0.58 : 0.38)),
-                  child: lineContent,
-                ),
-              ),
-            ),
-          );
-        }),
+    // Centering overrides the RTL/LTR side-anchoring in all three spots.
+    final Alignment lineAlignment = isCentered
+        ? Alignment.center
+        : (isRtl ? Alignment.centerRight : Alignment.centerLeft);
+    final TextAlign lineTextAlign = isCentered
+        ? TextAlign.center
+        : (isRtl ? TextAlign.right : TextAlign.left);
+
+    Widget lineContent;
+    if (isActive && (line.isInstrumental || line.text.trim().isEmpty)) {
+      // Instrumental/empty line: three dots light up one by one across the
+      // wait. Finishing all three means the next line is due.
+      lineContent = _InstrumentDots(
+        gap: line.endTime - line.startTime,
+        live: live,
+        lineStart: line.startTime,
+        fontSize: fontSize,
+      );
+    } else if (line.hasWords && isActive) {
+      lineContent = _WordByWordActiveLine(
+        line: line,
+        live: live,
+        isRtl: isRtl,
+        fontSize: fontSize,
+        onWordTap: onWordTap,
+        isCenter: isCentered,
+        perLetterAnimation: animateLetters,
+      );
+    } else {
+      lineContent = Text(
+        line.text.isEmpty ? '•••' : line.text,
+        textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+        textAlign: lineTextAlign,
+        style: textTheme.headlineSmall?.copyWith(
+          fontFamily: isRtl ? 'Vazirmatn' : null,
+          fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+          color: isActive ? scheme.primary : scheme.onSurface,
+          height: 1.35,
+          fontSize: fontSize,
+          shadows: isActive
+              ? [
+                  Shadow(
+                    color: scheme.primary.withValues(alpha: 0.35),
+                    blurRadius: 18,
+                  ),
+                ]
+              : null,
+        ),
+      );
+    }
+
+    if (blurSigma > 0) {
+      lineContent = ImageFiltered(
+        imageFilter: blurSigma <= 2.0 ? _inactiveBlurNear : _inactiveBlurFar,
+        child: lineContent,
+      );
+    }
+
+    // ListView.builder already gives each row its own repaint boundary, so
+    // the cached row is re-composited during fades/scales without repainting
+    // the rest of the viewport.
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        width: double.infinity,
+        alignment: lineAlignment,
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
+        child: AnimatedScale(
+          // Neutralized when centered (kept, not removed): scaling around
+          // Alignment.center spreads words sideways away from the center,
+          // which reads as a shift. Side-anchored modes keep the pop, where
+          // the anchored edge stays pinned.
+          scale: isCentered ? 1.0 : (isActive ? 1.03 : 0.94),
+          alignment: lineAlignment,
+          duration: const Duration(milliseconds: 450),
+          curve: Curves.easeOutCubic,
+          child: AnimatedOpacity(
+            duration: const Duration(milliseconds: 450),
+            curve: Curves.easeOutCubic,
+            opacity: isActive
+                ? 1.0
+                : (isPast ? 0.32 : (distance == 1 ? 0.58 : 0.38)),
+            child: lineContent,
+          ),
+        ),
       ),
     );
   }
@@ -680,7 +888,7 @@ class _AnimatedCoverBlobsBackgroundState
   static const int _idleFrameMs = 100;
   static const int _maxStepMs = 250;
   static const double _cycleSeconds = 28.0;
-  static const double _blurSigma = 55;
+  static const double _fieldShortSide = 260;
 
   /// How fast a line-change swell relaxes (per second of elapsed time).
   static const double _pulseDecay = 2.2;
@@ -694,13 +902,8 @@ class _AnimatedCoverBlobsBackgroundState
   // while the ticker is already publishing _phase, or inside didUpdateWidget
   // where the surrounding rebuild repaints it anyway.
   double _pulse = 0.0;
-  ui.ImageFilter? _blur;
   List<Color> _palette = [];
-
-  // Cached so that rebuilding this widget (theme change, new track) doesn't
-  // allocate a fresh native filter every time.
-  ui.ImageFilter get _blurFilter =>
-      _blur ??= ui.ImageFilter.blur(sigmaX: _blurSigma, sigmaY: _blurSigma);
+  int _paletteRequestId = 0;
 
   @override
   void initState() {
@@ -769,25 +972,33 @@ class _AnimatedCoverBlobsBackgroundState
   }
 
   Future<void> _extractPalette(Uint8List? bytes) async {
+    final requestId = ++_paletteRequestId;
     if (bytes == null || bytes.isEmpty) {
-      if (mounted) setState(() => _palette = []);
+      if (mounted && requestId == _paletteRequestId) {
+        setState(() => _palette = []);
+      }
       return;
     }
 
+    ui.Codec? codec;
+    ui.Image? image;
     try {
       // Decode cover art to a tiny 6x6 grid to sample dominant colors rapidly
-      final codec = await ui.instantiateImageCodec(
+      codec = await ui.instantiateImageCodec(
         bytes,
         targetWidth: 6,
         targetHeight: 6,
       );
+      if (!mounted || requestId != _paletteRequestId) return;
+
       final frame = await codec.getNextFrame();
-      final byteData = await frame.image.toByteData(
+      image = frame.image;
+      final byteData = await image.toByteData(
         format: ui.ImageByteFormat.rawRgba,
       );
-      frame.image.dispose();
-
+      if (!mounted || requestId != _paletteRequestId) return;
       if (byteData == null) return;
+
       final data = byteData.buffer.asUint8List();
       final extracted = <Color>[];
 
@@ -811,10 +1022,15 @@ class _AnimatedCoverBlobsBackgroundState
         }
       }
 
-      if (mounted && extracted.isNotEmpty) {
+      if (mounted && requestId == _paletteRequestId && extracted.isNotEmpty) {
         setState(() => _palette = extracted);
       }
-    } catch (_) {}
+    } catch (_) {
+      // Ignore decode failures and keep the previous palette.
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
   }
 
   @override
@@ -833,52 +1049,81 @@ class _AnimatedCoverBlobsBackgroundState
           ];
 
     return RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ColoredBox(color: scheme.surface),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.hasBoundedWidth
+              ? constraints.maxWidth
+              : 400.0;
+          final height = constraints.hasBoundedHeight
+              ? constraints.maxHeight
+              : 800.0;
 
-          // Blob field. Repaints are driven by _phase (≈25 fps playing,
-          // ≈10 fps paused) instead of a 60 fps controller, so the full-screen
-          // blur pass below runs roughly a quarter as often.
-          ImageFiltered(
-            imageFilter: _blurFilter,
-            child: AnimatedBuilder(
-              animation: _phase,
-              builder: (context, _) => CustomPaint(
-                painter: _ColorBlobsPainter(
-                  phase: _phase.value,
-                  pulse: _pulse,
-                  colors: colors,
-                  isDark: isDark,
+          // The blob field is made of smooth radial gradients. Rendering it
+          // small and letting the compositor upscale it gives the same soft,
+          // dreamy diffusion as a huge gaussian blur without a full-screen
+          // blur pass on every frame — which is what made tab switches stutter.
+          final downscale = (math.min(width, height) / _fieldShortSide).clamp(
+            1.0,
+            4.0,
+          );
+
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              ColoredBox(color: scheme.surface),
+
+              // Blob field. Repaints are driven by _phase (≈25 fps playing,
+              // ≈10 fps paused) instead of a 60 fps controller. The inner
+              // boundary keeps those repaints local to this low-res layer.
+              IgnorePointer(
+                child: FittedBox(
+                  fit: BoxFit.fill,
+                  child: RepaintBoundary(
+                    child: SizedBox(
+                      width: width / downscale,
+                      height: height / downscale,
+                      child: AnimatedBuilder(
+                        animation: _phase,
+                        builder: (context, _) => CustomPaint(
+                          painter: _ColorBlobsPainter(
+                            phase: _phase.value,
+                            pulse: _pulse,
+                            colors: colors,
+                            isDark: isDark,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
 
-          // Contrast scrim with depth: lighter in the lyric band so the cover
-          // colours show through, closing down toward the edges and the island.
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                stops: const [0.0, 0.42, 1.0],
-                colors: isDark
-                    ? [
-                        scheme.surface.withValues(alpha: 0.44),
-                        scheme.surface.withValues(alpha: 0.5),
-                        scheme.surface.withValues(alpha: 0.76),
-                      ]
-                    : [
-                        scheme.surface.withValues(alpha: 0.56),
-                        scheme.surface.withValues(alpha: 0.62),
-                        scheme.surface.withValues(alpha: 0.82),
-                      ],
+              // Contrast scrim with depth: lighter in the lyric band so the
+              // cover colours show through, closing down toward the edges
+              // and the island.
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: const [0.0, 0.42, 1.0],
+                    colors: isDark
+                        ? [
+                            scheme.surface.withValues(alpha: 0.44),
+                            scheme.surface.withValues(alpha: 0.5),
+                            scheme.surface.withValues(alpha: 0.76),
+                          ]
+                        : [
+                            scheme.surface.withValues(alpha: 0.56),
+                            scheme.surface.withValues(alpha: 0.62),
+                            scheme.surface.withValues(alpha: 0.82),
+                          ],
+                  ),
+                ),
               ),
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -1094,6 +1339,7 @@ class _FloatingTrackIsland extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    final overlayAvailable = isOverlayActive || controller.hasOverlayPermission;
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(28),
@@ -1157,13 +1403,21 @@ class _FloatingTrackIsland extends StatelessWidget {
                     icon: Icon(
                       isOverlayActive
                           ? Icons.picture_in_picture_rounded
-                          : Icons.picture_in_picture_alt_rounded,
+                          : overlayAvailable
+                          ? Icons.picture_in_picture_alt_rounded
+                          : Icons.picture_in_picture_alt_outlined,
                       size: 20,
-                      color: isOverlayActive ? scheme.primary : null,
+                      color: isOverlayActive
+                          ? scheme.primary
+                          : overlayAvailable
+                          ? scheme.onSurfaceVariant
+                          : scheme.onSurface.withValues(alpha: 0.30),
                     ),
                     tooltip: isOverlayActive
                         ? 'Close Floating Lyrics'
-                        : 'Float Lyrics Over Apps',
+                        : overlayAvailable
+                        ? 'Float Lyrics Over Apps'
+                        : 'Enable permission for Floating Lyrics',
                     onPressed: onToggleOverlay,
                   ),
                   if (onShareCard != null)
@@ -1336,22 +1590,24 @@ class _WordSlot {
 
   bool get splitsLetters => letters.isNotEmpty;
 
-  /// Traveling letter emphasis: ONE letter at a time swells to 1.2x while the
-  /// word's other letters stay at their normal size. The emphasis rides the
-  /// fill sweep — letter i is the highlight when the sweep edge crosses its
-  /// slice, swelling up and relaxing over a ~2-slice window, so the bump
-  /// travels through the word and exits exactly as the word completes.
-  /// Paint-only: layout boxes never change.
-  double grow(int index, int elapsedMs) {
+  /// Traveling letter emphasis: ONE letter at a time swells while the fill
+  /// sweep crosses its slice, returning a 0..1 amplitude. The caller skips
+  /// transforms at rest, and rides the fill sweep so the bump travels through
+  /// the word and exits exactly as the word completes. Paint-only: layout
+  /// boxes never change.
+  double swell(int index, int elapsedMs) {
     if (!splitsLetters || elapsedMs <= 0 || elapsedMs >= durationMs) {
-      return 1.0;
+      return 0;
     }
     final t = ((elapsedMs - letterStarts[index]) / letterWindowMs).clamp(
       0.0,
       1.0,
     );
-    if (t <= 0.0 || t >= 1.0) return 1.0;
-    return 1.0 + 0.20 * math.sin(t * math.pi);
+    if (t <= 0.0 || t >= 1.0) return 0;
+    // sin² rises and settles with zero velocity at both ends, so the swell
+    // glides instead of popping in or snapping back.
+    final s = math.sin(t * math.pi);
+    return s * s;
   }
 }
 
@@ -1507,13 +1763,6 @@ class _WordByWordActiveLineState extends State<_WordByWordActiveLine> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<Duration>(
-      valueListenable: widget.live,
-      builder: (context, livePosition, _) => _render(context, livePosition),
-    );
-  }
-
-  Widget _render(BuildContext context, Duration livePosition) {
     final scheme = Theme.of(context).colorScheme;
     final isRtl = widget.isRtl;
     final baseStyle = Theme.of(context).textTheme.headlineSmall?.copyWith(
@@ -1531,7 +1780,22 @@ class _WordByWordActiveLineState extends State<_WordByWordActiveLine> {
       runSpacing: 6,
       children: [
         for (final slot in _slots)
-          _buildWord(slot, livePosition, scheme, baseStyle),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onWordTap != null
+                ? () => widget.onWordTap!(slot.tapAt)
+                : null,
+            child: RepaintBoundary(
+              child: _AnimatedWord(
+                slot: slot,
+                live: widget.live,
+                baseStyle: baseStyle,
+                scheme: scheme,
+                isRtl: isRtl,
+                fontSize: widget.fontSize,
+              ),
+            ),
+          ),
       ],
     );
 
@@ -1543,99 +1807,160 @@ class _WordByWordActiveLineState extends State<_WordByWordActiveLine> {
       child: widget.isCenter ? Center(child: content) : content,
     );
   }
+}
 
-  Widget _buildWord(
-    _WordSlot slot,
-    Duration livePosition,
-    ColorScheme scheme,
-    TextStyle? baseStyle,
-  ) {
-    final elapsedMs = (livePosition - slot.start).inMilliseconds;
-    final progress = (elapsedMs / slot.durationMs).clamp(0.0, 1.0);
+/// One word of the active lyric line. Only this widget listens to the live
+/// playback position: upcoming and finished words return their cached widget
+/// unchanged, so a 60fps tick rebuilds the single word currently being sung
+/// instead of every letter on the line. Paint-only transforms keep layout
+/// rock steady while letters swell.
+class _AnimatedWord extends StatefulWidget {
+  final _WordSlot slot;
+  final ValueListenable<Duration> live;
+  final TextStyle? baseStyle;
+  final ColorScheme scheme;
+  final bool isRtl;
+  final double fontSize;
 
-    Widget styledText(String text, {required bool dim, required bool fill}) {
-      return Text(
-        text,
-        style: baseStyle?.copyWith(
-          color: dim
-              ? scheme.onSurface.withValues(alpha: 0.35)
-              : (fill ? Colors.white : scheme.primary),
-          shadows: dim
-              ? null
-              : [
-                  Shadow(
-                    color: scheme.primary.withValues(alpha: 0.45),
-                    blurRadius: fill ? 14 : 16,
-                  ),
-                ],
-        ),
-      );
+  const _AnimatedWord({
+    required this.slot,
+    required this.live,
+    required this.baseStyle,
+    required this.scheme,
+    required this.isRtl,
+    required this.fontSize,
+  });
+
+  @override
+  State<_AnimatedWord> createState() => _AnimatedWordState();
+}
+
+class _AnimatedWordState extends State<_AnimatedWord> {
+  Widget? _restChild;
+  bool? _restDim;
+
+  @override
+  void didUpdateWidget(covariant _AnimatedWord oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.slot != widget.slot ||
+        oldWidget.baseStyle != widget.baseStyle ||
+        oldWidget.scheme != widget.scheme ||
+        oldWidget.isRtl != widget.isRtl ||
+        oldWidget.fontSize != widget.fontSize) {
+      _restChild = null;
+      _restDim = null;
     }
+  }
 
-    // A letter that isn't swelling is returned untransformed: at rest a
-    // Transform is a whole render object for nothing.
-    Widget letter(int index, {required bool dim}) {
-      final text = styledText(slot.letters[index], dim: dim, fill: false);
-      final grow = slot.grow(index, elapsedMs);
-      if (grow == 1.0) return text;
-      return Transform.scale(
-        scale: grow,
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Duration>(
+      valueListenable: widget.live,
+      builder: (context, livePosition, _) {
+        final slot = widget.slot;
+        final elapsedMs = (livePosition - slot.start).inMilliseconds;
+        if (elapsedMs <= 0) return _rest(dim: true);
+        if (elapsedMs >= slot.durationMs) return _rest(dim: false);
+        return _activeWord(elapsedMs);
+      },
+    );
+  }
+
+  Color get _dimColor => widget.scheme.onSurface.withValues(alpha: 0.35);
+
+  Widget _styledText(String text, {required bool dim}) {
+    final scheme = widget.scheme;
+    return Text(
+      text,
+      style: widget.baseStyle?.copyWith(
+        // Inside a ShaderMask this color is replaced by the gradient; at rest
+        // it stays a soft theme tint with a gentle glow, so the hand-off from
+        // the finished sweep to the resting word is seamless.
+        color: dim ? _dimColor : scheme.primary,
+        shadows: dim
+            ? null
+            : [
+                Shadow(
+                  color: scheme.primary.withValues(alpha: 0.45),
+                  blurRadius: 14,
+                ),
+              ],
+      ),
+    );
+  }
+
+  Widget _letter(int index, {required bool dim, int? elapsedMs}) {
+    final text = _styledText(widget.slot.letters[index], dim: dim);
+    final swell = elapsedMs == null ? 0.0 : widget.slot.swell(index, elapsedMs);
+    if (swell <= 0.001) return text;
+
+    return Transform.translate(
+      offset: Offset(0, -widget.fontSize * 0.05 * swell),
+      child: Transform.scale(
+        scale: 1.0 + 0.16 * swell,
         alignment: Alignment.bottomCenter,
         child: text,
-      );
-    }
+      ),
+    );
+  }
 
-    Widget letterRow({required bool dim}) => Row(
+  Widget _letterRow({required bool dim, int? elapsedMs}) {
+    final slot = widget.slot;
+    return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (var i = 0; i < slot.letters.length; i++) letter(i, dim: dim),
-        if (!slot.isLast) Text(' ', style: baseStyle),
+        for (var i = 0; i < slot.letters.length; i++)
+          _letter(i, dim: dim, elapsedMs: elapsedMs),
+        if (!slot.isLast) Text(' ', style: widget.baseStyle),
       ],
     );
+  }
 
-    final wordChild = progress <= 0.0
-        ? (slot.splitsLetters
-              ? letterRow(dim: true)
-              : styledText(slot.displayText, dim: true, fill: false))
-        : progress >= 1.0
-        ? (slot.splitsLetters
-              ? letterRow(dim: false)
-              : styledText(slot.displayText, dim: false, fill: false))
-        : ShaderMask(
-            blendMode: BlendMode.srcIn,
-            shaderCallback: (bounds) {
-              return LinearGradient(
-                begin: widget.isRtl
-                    ? Alignment.centerRight
-                    : Alignment.centerLeft,
-                end: widget.isRtl
-                    ? Alignment.centerLeft
-                    : Alignment.centerRight,
-                stops: [
-                  (progress - 0.03).clamp(0.0, 1.0),
-                  (progress + 0.03).clamp(0.0, 1.0),
-                ],
-                colors: [
-                  scheme.primary,
-                  scheme.onSurface.withValues(alpha: 0.35),
-                ],
-              ).createShader(bounds);
-            },
-            // One sweep across the whole word; the enlarged letters scale
-            // underneath it, so the fill edge stays smooth.
-            child: slot.splitsLetters
-                ? letterRow(dim: false)
-                : styledText(slot.displayText, dim: false, fill: true),
-          );
+  Widget _rest({required bool dim}) {
+    if (_restChild != null && _restDim == dim) return _restChild!;
+    final slot = widget.slot;
+    final child = slot.splitsLetters
+        ? _letterRow(dim: dim)
+        : _styledText(slot.displayText, dim: dim);
+    _restDim = dim;
+    return _restChild = child;
+  }
 
-    // The active word itself stays perfectly still: the traveling letter
-    // swell carries the animation, so there is no hop/shake.
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: widget.onWordTap != null
-          ? () => widget.onWordTap!(slot.tapAt)
-          : null,
-      child: wordChild,
+  Widget _activeWord(int elapsedMs) {
+    final slot = widget.slot;
+    final scheme = widget.scheme;
+    final progress = (elapsedMs / slot.durationMs).clamp(0.0, 1.0);
+
+    // Soft feather behind the sweep edge with a bright leading glint, so the
+    // fill flows into the unfilled word instead of stepping with a hard edge.
+    final lead = progress;
+    final start = (lead - 0.16).clamp(0.0, 1.0);
+    final end = (lead + 0.055).clamp(0.0, 1.0);
+    final dim = _dimColor;
+    // The glint fades out at both ends of the word, so the hand-off from the
+    // sweep to the resting primary-colored word never snaps.
+    final glint = math.sin(progress * math.pi);
+    final highlight = Color.lerp(
+      scheme.primary,
+      Colors.white,
+      (scheme.brightness == Brightness.dark ? 0.42 : 0.18) * glint,
+    )!;
+
+    final child = slot.splitsLetters
+        ? _letterRow(dim: false, elapsedMs: elapsedMs)
+        : _styledText(slot.displayText, dim: false);
+
+    return ShaderMask(
+      blendMode: BlendMode.srcIn,
+      shaderCallback: (bounds) {
+        return LinearGradient(
+          begin: widget.isRtl ? Alignment.centerRight : Alignment.centerLeft,
+          end: widget.isRtl ? Alignment.centerLeft : Alignment.centerRight,
+          stops: [0.0, start, lead, end, 1.0],
+          colors: [scheme.primary, scheme.primary, highlight, dim, dim],
+        ).createShader(bounds);
+      },
+      child: child,
     );
   }
 }

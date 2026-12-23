@@ -84,9 +84,15 @@ class AppSettingsController extends ChangeNotifier {
   double _lyricsFontSize = 24.0;
   bool _blurInactiveLyrics = true;
 
-  bool _centerLyrics = false;
+  bool _centerLyrics = true;
   bool _keepScreenAwake = false;
   bool _animateLetters = true;
+
+  // Global Lyrics Timing Offset (seconds). Positive delays lyrics, negative
+  // shows them earlier. Applied to Live Lyrics and the floating overlay.
+  double _lyricsOffsetSeconds = 0.0;
+  static const double minLyricsOffsetSeconds = -10.0;
+  static const double maxLyricsOffsetSeconds = 10.0;
 
   // Floating Overlay Customization
   OverlayShape _overlayShape = OverlayShape.rounded;
@@ -102,6 +108,9 @@ class AppSettingsController extends ChangeNotifier {
 
   // Updates
   String? _skippedUpdateVersion;
+
+  // Onboarding
+  bool _hasSeenBatchDownloadPrompt = false;
 
   final List<LyricsProvider> _providerPriority = [
     LyricsProvider.lrcmux,
@@ -141,7 +150,24 @@ class AppSettingsController extends ChangeNotifier {
   bool get keepScreenAwake => _keepScreenAwake;
   bool get animateLetters => _animateLetters;
 
+  double get lyricsOffsetSeconds => _lyricsOffsetSeconds;
+  int get lyricsOffsetMs => (_lyricsOffsetSeconds * 1000).round();
+
+  /// Converts an actual playback position into the timeline used to match
+  /// lyrics. A positive offset delays lyrics (the lyric timeline lags behind
+  /// playback); a negative offset makes lyrics appear earlier.
+  Duration lyricsPositionFromPlayback(Duration playbackPosition) =>
+      playbackPosition - Duration(milliseconds: lyricsOffsetMs);
+
+  /// Converts a lyric timestamp into the playback position to seek to so the
+  /// requested lyric lands exactly on time with the global offset applied.
+  Duration playbackPositionForLyrics(Duration lyricPosition) {
+    final ms = lyricPosition.inMilliseconds + lyricsOffsetMs;
+    return Duration(milliseconds: ms < 0 ? 0 : ms);
+  }
+
   String? get skippedUpdateVersion => _skippedUpdateVersion;
+  bool get hasSeenBatchDownloadPrompt => _hasSeenBatchDownloadPrompt;
 
   List<LyricsProvider> get providerPriority =>
       List.unmodifiable(_providerPriority);
@@ -246,7 +272,15 @@ class AppSettingsController extends ChangeNotifier {
       final heightDp = (map['overlayHeightDp'] as num?)?.toDouble();
       if (heightDp != null) _overlayHeightDp = heightDp.clamp(120.0, 400.0);
 
+      final lyricsOffset = (map['lyricsOffsetSeconds'] as num?)?.toDouble();
+      if (lyricsOffset != null) {
+        _lyricsOffsetSeconds = _normalizeLyricsOffset(lyricsOffset);
+      }
+
       _skippedUpdateVersion = map['skippedUpdateVersion'] as String?;
+      _hasSeenBatchDownloadPrompt =
+          (map['hasSeenBatchDownloadPrompt'] as bool?) ??
+          _hasSeenBatchDownloadPrompt;
 
       final priorityList = (map['providerPriority'] as List<dynamic>?)
           ?.whereType<String>()
@@ -319,7 +353,9 @@ class AppSettingsController extends ChangeNotifier {
         'overlayFullWidth': _overlayFullWidth,
         'overlayWidthDp': _overlayWidthDp,
         'overlayHeightDp': _overlayHeightDp,
+        'lyricsOffsetSeconds': _lyricsOffsetSeconds,
         'skippedUpdateVersion': _skippedUpdateVersion,
+        'hasSeenBatchDownloadPrompt': _hasSeenBatchDownloadPrompt,
         'providerPriority': _providerPriority.map((e) => e.name).toList(),
         'enabledProviders': _enabledProviders.map((e) => e.name).toList(),
         'useFallbackProvider': _useFallbackProvider,
@@ -442,6 +478,13 @@ class AppSettingsController extends ChangeNotifier {
     _saveSettings();
   }
 
+  void markBatchDownloadPromptSeen() {
+    if (_hasSeenBatchDownloadPrompt) return;
+    _hasSeenBatchDownloadPrompt = true;
+    notifyListeners();
+    _saveSettings();
+  }
+
   // --- Provider & Theme Setters ---
 
   void setPreferStandardLrcOverElrc(bool value) {
@@ -525,5 +568,29 @@ class AppSettingsController extends ChangeNotifier {
     _animateLetters = value;
     notifyListeners();
     _saveSettings();
+  }
+
+  static double _normalizeLyricsOffset(double seconds) {
+    final clamped = seconds
+        .clamp(minLyricsOffsetSeconds, maxLyricsOffsetSeconds)
+        .toDouble();
+    final rounded = (clamped * 10).round() / 10;
+    return rounded == 0 ? 0.0 : rounded;
+  }
+
+  void setLyricsOffsetSeconds(double seconds) {
+    final next = _normalizeLyricsOffset(seconds);
+    if (_lyricsOffsetSeconds == next) return;
+    _lyricsOffsetSeconds = next;
+    notifyListeners();
+    _saveSettings();
+  }
+
+  void nudgeLyricsOffset(double deltaSeconds) {
+    setLyricsOffsetSeconds(_lyricsOffsetSeconds + deltaSeconds);
+  }
+
+  void resetLyricsOffset() {
+    setLyricsOffsetSeconds(0.0);
   }
 }

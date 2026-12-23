@@ -183,6 +183,31 @@ or split into different arch types:
 flutter build apk --release --split-per-abi
 ```
 
+## 📦 F-Droid
+
+LRCSync is published on F-Droid from source. The build recipe lives in
+[`.fdroid.yml`](.fdroid.yml) (read directly by the F-Droid build server from this
+repo) and the store listing metadata lives in
+[`fastlane/metadata/android/`](fastlane/metadata/android), with changelogs named
+by versionCode (`changelogs/<versionCode>.txt`).
+
+- F-Droid builds are run with `--dart-define=FDROID=true`, which disables the
+  in-app GitHub self-updater and hides the About/Updates section — updates are
+  handled by the store. GitHub Release APKs are built without that flag, so
+  their updater stays enabled.
+- The F-Droid recipe pins the exact Flutter SDK commit from `.metadata`
+  (also used as `flutter-version` in `.github/workflows/`). Keep all three in
+  sync when upgrading Flutter.
+
+### Release checklist
+
+1. Bump `version` in `pubspec.yaml` and add
+   `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`.
+2. Commit, push, then tag and push `v<versionName>` (the F-Droid recipe builds
+   from that tag).
+3. Add/update the `Builds:` entry in `.fdroid.yml`, and submit it through the
+   fdroiddata merge request (or the app's RFP issue).
+
 ## 🤝 Acknowledgements
 
 - [LRCLIB](https://lrclib.net/) for providing a free, open-source crowdsourced synced lyrics API.
